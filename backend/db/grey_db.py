@@ -1633,14 +1633,14 @@ def printed_stock_visibility(fabric_code: str = "", *, include_zero: bool = Fals
         seen.add(uk)
         so_row = conn.execute(
             """SELECT COALESCE(SUM(qty),0) q FROM printed_fabric_reservations
-               WHERE UPPER(TRIM(fabric_code))=? AND status='Active'
+               WHERE UPPER(TRIM(fabric_code))=? AND status IN ('Active','JO Created')
                  AND COALESCE(reservation_kind,'so')!='advance'
                  AND TRIM(COALESCE(so_number,''))!=''""",
             (uk,),
         ).fetchone()
         adv_row = conn.execute(
             """SELECT COALESCE(SUM(qty),0) q FROM printed_fabric_reservations
-               WHERE UPPER(TRIM(fabric_code))=? AND status='Active'
+               WHERE UPPER(TRIM(fabric_code))=? AND status IN ('Active','JO Created')
                  AND COALESCE(reservation_kind,'so')='advance'""",
             (uk,),
         ).fetchone()

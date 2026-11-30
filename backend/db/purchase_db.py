@@ -1961,27 +1961,37 @@ def update_min_status(minid: int, status: str):
             raise ValueError(
                 "Issue qty is outside the BOM tolerance — a Manager / Admin must approve before this can be confirmed"
             )
+        if cur_status == "Cancelled":
+            conn.close()
+            raise ValueError(
+                "This Material Issue is Cancelled — restore to Draft or regenerate from BOM first"
+            )
         if cur_status != "Draft":
             conn.close()
             raise ValueError("Only Draft issue notes can be confirmed")
         if int(note.get("stock_posted") or 0):
             conn.close()
             raise ValueError("Stock already posted for this issue note")
-        # Tolerance gate (shared helper): unapproved over-tolerance lines cannot be confirmed.
+        # Tolerance gate: route over-tolerance Draft → Pending Approval (so Approve appears),
+        # instead of only returning an error while leaving status as Draft.
         if not str(note.get("approved_by") or "").strip():
             from ..services import min_tolerance
-            from ..services.jwo_issue_variance import _line_basis
+            from ..services.jwo_issue_variance import _line_basis, refresh_approval_state
 
-            for ln in lines:
-                if min_tolerance.exceeds_tolerance(
+            over = any(
+                min_tolerance.exceeds_tolerance(
                     _line_basis(ln)[0], float(ln.get("issue_qty") or 0)
-                ):
-                    conn.close()
-                    raise ValueError(
-                        f"Issue qty for {ln.get('material_code')} is outside the "
-                        f"{min_tolerance.get_tolerance_pct():g}% BOM tolerance — "
-                        "Manager approval required before confirming"
-                    )
+                )
+                for ln in lines
+            )
+            if over:
+                conn.close()
+                state = refresh_approval_state(minid)
+                raise ValueError(
+                    f"Issue qty is outside the {min_tolerance.get_tolerance_pct():g}% BOM tolerance — "
+                    f"status set to {state.get('status') or 'Pending Approval'}. "
+                    "A Manager / Admin must approve before this can be confirmed."
+                )
         _sync_item_master_stock(
             lines,
             grn_or_min_number=note.get("min_number") or "",
@@ -2007,11 +2017,31 @@ def update_min_status(minid: int, status: str):
             )
             _post_min_grey_ledger(note, lines, reverse=True)
             conn.execute(
-                "UPDATE material_issue_notes SET status='Cancelled', stock_posted=0 WHERE id=?",
+                """UPDATE material_issue_notes
+                   SET status='Cancelled', stock_posted=0,
+                       approval_required=0, approved_by='', approved_at=''
+                   WHERE id=?""",
                 (minid,),
             )
         else:
-            conn.execute("UPDATE material_issue_notes SET status='Cancelled' WHERE id=?", (minid,))
+            # Draft / Pending Approval cancel — clear pending approval so regenerate is clean.
+            conn.execute(
+                """UPDATE material_issue_notes
+                   SET status='Cancelled', approval_required=0, approved_by='', approved_at=''
+                   WHERE id=?""",
+                (minid,),
+            )
+    elif new_status == "Draft" and cur_status == "Cancelled":
+        # Restore cancelled (unposted) MIN so the same JWO can proceed without a new JO.
+        if int(note.get("stock_posted") or 0):
+            conn.close()
+            raise ValueError("Cannot restore a cancelled MIN that had stock posted — regenerate instead")
+        conn.execute(
+            """UPDATE material_issue_notes
+               SET status='Draft', approval_required=0, approved_by='', approved_at=''
+               WHERE id=?""",
+            (minid,),
+        )
     else:
         conn.execute("UPDATE material_issue_notes SET status=? WHERE id=?", (new_status, minid))
     conn.commit()

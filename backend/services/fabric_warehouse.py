@@ -438,23 +438,30 @@ def _collect_reservations(grey: Optional[sqlite3.Connection]) -> List[Dict[str, 
             continue
         kind = str(r["reservation_kind"] if "reservation_kind" in r.keys() else "so").lower() or "so"
         is_adv = kind == "advance"
-        status = str(r["status"] or "")
-        # Cutting-issued reservation qty is stored on the row as qty; consumed qty is in cutting_issued_qty
         so_ref = r["so_number"] or ""
         remarks = " ".join(x for x in [r["sku"] or "", r["remarks"] or ""] if x).strip()
         base_ts = r["reserved_date"] or ""
-        if qty > _EPS:
+        # Fully released rows keep qty=0 — reconstruct original allocation from release history
+        # so the ledger still shows +ALLOC and −RELEASE pairs.
+        hist = released_by_id.get(rid, [])
+        released_sum = sum(_f(h["qty"]) for h in hist if str(h["event_type"] or "") == "PF_RELEASE")
+        locked_sum = sum(_f(h["qty"]) for h in hist if str(h["event_type"] or "") == "PF_LOCK_CUTTING")
+        orig_alloc = round(qty + released_sum + locked_sum, 3)
+        if orig_alloc > _EPS:
             out.append(_event(
                 day=base_ts, ts=base_ts, pcode=code, name=r["fabric_name"] or "",
                 txn_type=T_RESERVE_ADV if is_adv else T_RESERVE_SO, ref_type="RES",
                 ref_no=f"RES-{rid}", from_wh="Free", to_wh="Advance" if is_adv else "SO Allocated",
-                qty=qty, so_alloc=0.0 if is_adv else qty, adv_alloc=qty if is_adv else 0.0,
+                qty=orig_alloc, so_alloc=0.0 if is_adv else orig_alloc,
+                adv_alloc=orig_alloc if is_adv else 0.0,
                 physical_move=False, so_ref=so_ref,
                 user=(r["reserved_by"] if "reserved_by" in r.keys() else "") or "",
                 remarks=remarks, source="printed_fabric_reservations",
             ))
-        for h in released_by_id.get(rid, []):
-            hq = _f(h["qty"]) or qty
+        for h in hist:
+            hq = _f(h["qty"])
+            if hq <= _EPS:
+                continue
             consumed = h["event_type"] == "PF_LOCK_CUTTING"
             # A cutting lock row is one history row per lock event; the physical OUT is the
             # jo_fabric_issues row. Here we only free the allocation bucket.

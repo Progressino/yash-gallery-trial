@@ -820,8 +820,13 @@ function JWOMinPanel({ jwoId, jwoNumber }: { jwoId: number; jwoNumber: string })
     onSuccess: () => {
       void refetch()
       qc.invalidateQueries({ queryKey: ['mins'] })
+      qc.invalidateQueries({ queryKey: ['jwo-issue-note', jwoId] })
     },
     onError: (e: unknown) => {
+      // Confirm on over-tolerance sets Pending Approval then returns 400 — refresh so Approve appears.
+      void refetch()
+      qc.invalidateQueries({ queryKey: ['mins'] })
+      qc.invalidateQueries({ queryKey: ['jwo-issue-note', jwoId] })
       const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
       alert(msg || 'Could not update issue note')
     },
@@ -876,15 +881,50 @@ function JWOMinPanel({ jwoId, jwoNumber }: { jwoId: number; jwoNumber: string })
               </button>
             </>
           )}
-          {note.status === 'Pending Approval' && canApprove && (
-            <button
-              type="button"
-              onClick={() => approveMut.mutate()}
-              disabled={approveMut.isPending}
-              className="text-xs px-2 py-1 rounded bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50"
-            >
-              {approveMut.isPending ? '…' : '✔ Approve over-tolerance issue'}
-            </button>
+          {note.status === 'Pending Approval' && (
+            <>
+              {canApprove && (
+                <button
+                  type="button"
+                  onClick={() => approveMut.mutate()}
+                  disabled={approveMut.isPending}
+                  className="text-xs px-2 py-1 rounded bg-amber-600 text-white hover:bg-amber-700 disabled:opacity-50"
+                >
+                  {approveMut.isPending ? '…' : '✔ Approve over-tolerance issue'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => statusMut.mutate('Cancelled')}
+                disabled={statusMut.isPending}
+                className="text-xs px-2 py-1 rounded border border-red-200 text-red-700 bg-white hover:bg-red-50 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+            </>
+          )}
+          {note.status === 'Cancelled' && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  if (!window.confirm('Restore this cancelled MIN to Draft so you can adjust / confirm again?')) return
+                  statusMut.mutate('Draft')
+                }}
+                disabled={statusMut.isPending}
+                className="text-xs px-2 py-1 rounded bg-[#002B5B] text-white hover:bg-[#003d7a] disabled:opacity-50"
+              >
+                {statusMut.isPending ? '…' : '↩ Restore to Draft'}
+              </button>
+              <button
+                type="button"
+                onClick={() => regen.mutate()}
+                disabled={regen.isPending}
+                className="text-xs px-2 py-1 border border-sky-300 rounded bg-white text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+              >
+                {regen.isPending ? '…' : '↻ Generate fresh MIN from BOM'}
+              </button>
+            </>
           )}
           <button
             type="button"
@@ -893,26 +933,38 @@ function JWOMinPanel({ jwoId, jwoNumber }: { jwoId: number; jwoNumber: string })
           >
             🖨️ Print MIN
           </button>
-          <button
-            type="button"
-            onClick={() => regen.mutate()}
-            disabled={regen.isPending || note.status === 'Confirmed'}
-            className="text-xs px-2 py-1 border border-sky-300 rounded bg-white text-sky-800 hover:bg-sky-100 disabled:opacity-50"
-          >
-            {regen.isPending ? '…' : '↻ Refresh from BOM'}
-          </button>
+          {note.status !== 'Cancelled' && (
+            <button
+              type="button"
+              onClick={() => regen.mutate()}
+              disabled={regen.isPending || note.status === 'Confirmed'}
+              className="text-xs px-2 py-1 border border-sky-300 rounded bg-white text-sky-800 hover:bg-sky-100 disabled:opacity-50"
+            >
+              {regen.isPending ? '…' : '↻ Refresh from BOM'}
+            </button>
+          )}
         </div>
       </div>
       {note.status === 'Draft' && (
         <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
           Draft — stock is <strong>not</strong> deducted until you click <strong>Confirm Issue</strong>.
-          {note.approved_by ? ` Over-tolerance qty approved by ${note.approved_by}.` : ''}
+          {note.approved_by
+            ? ` Over-tolerance qty approved by ${note.approved_by}${note.approved_at ? ` at ${note.approved_at}` : ''}.`
+            : ''}
         </p>
       )}
       {note.status === 'Pending Approval' && (
         <p className="text-xs text-orange-800 bg-orange-50 border border-orange-200 rounded px-2 py-1">
           <strong>Pending Approval</strong> — issue qty is outside the ±{tolerancePct}% BOM tolerance.
-          {canApprove ? ' Approve to allow confirmation.' : ' A Manager / Admin must approve before this can be confirmed.'}
+          Approver role: <strong>Manager / Admin / Sir</strong>.
+          {canApprove
+            ? ' Use Approve above, then Confirm Issue.'
+            : ' Ask a Manager / Admin / Sir to open this JWO and approve — then Confirm Issue.'}
+        </p>
+      )}
+      {note.status === 'Cancelled' && (
+        <p className="text-xs text-red-800 bg-red-50 border border-red-200 rounded px-2 py-1">
+          <strong>Cancelled</strong> — no stock was posted. Restore to Draft to keep the same issue qty, or generate a fresh MIN from BOM. You do not need a new Job Work Order.
         </p>
       )}
       {note.lines.length === 0 ? (

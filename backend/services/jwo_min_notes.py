@@ -269,6 +269,15 @@ def create_min_for_jwo(jwoid: int, jwo_number: str, jwo: dict, jwo_lines: list[d
     conn.commit()
     conn.close()
     note = get_min_by_jwo_id(jwoid)
+    if note and note.get("id"):
+        # Re-apply tolerance gate after regenerate / restore so over-BOM qty gets Pending Approval.
+        try:
+            from .jwo_issue_variance import refresh_approval_state
+
+            refresh_approval_state(int(note["id"]))
+            note = get_min_by_jwo_id(jwoid) or note
+        except Exception:
+            pass
     if note:
         try:
             from ..db import document_audit_db as _audit

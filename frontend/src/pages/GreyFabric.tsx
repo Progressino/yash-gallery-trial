@@ -528,7 +528,7 @@ export default function GreyFabric() {
     queryKey: ['grey-planning-pf-release', releaseFilter.fabric, releaseFilter.so, releaseFilter.closedJoOnly],
     queryFn: () => api.get('/grey/planning/printed-allocations', {
       params: {
-        status: 'Active',
+        // Empty status → Active + JO Created (open holds). Active-only hid JO Created and left Free stuck.
         kind: 'so',
         fabric_code: releaseFilter.fabric || undefined,
         so_number: releaseFilter.so || undefined,
@@ -1482,7 +1482,7 @@ export default function GreyFabric() {
               <p className="text-xs text-gray-600 max-w-3xl">
                 Use when fabric was already physically issued / Cutting JO is closed but Confirm Issue was not available.
                 Releases move reserved metres to <b>Free Stock</b> without changing physical stock or JO history.
-                Style advance holds stay on Printed Fabric → Advance Reservation.
+                Lists <b>Active</b> and <b>JO Created</b> holds (both block Free Stock). Style advance holds stay on Printed Fabric → Advance Reservation.
               </p>
               <div className="flex flex-wrap gap-2 items-end text-xs">
                 <label>P-Code

@@ -634,6 +634,14 @@ def planning_merge_case_duplicates(dry_run: bool = False):
     return merge_printed_fabric_case_duplicates(dry_run=bool(dry_run))
 
 
+@router.post("/planning/reconcile-checked-reservations")
+def planning_reconcile_checked_reservations(dry_run: bool = False):
+    """Admin repair: set reserved/available from open Active+JO Created reservation rows."""
+    from ..services.fabric_code_normalize import reconcile_printed_checked_vs_reservations
+
+    return reconcile_printed_checked_vs_reservations(dry_run=bool(dry_run))
+
+
 @router.get("/planning/history")
 def planning_history(
     limit: int = 200,

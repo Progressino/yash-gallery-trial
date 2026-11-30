@@ -5,7 +5,7 @@ import pytest
 
 from backend.db import item_db, purchase_db
 from backend.services import jwo_issue_variance as v
-from backend.services.jwo_min_notes import get_min_by_jwo_id
+from backend.services.jwo_min_notes import create_min_for_jwo, get_min_by_jwo_id
 
 GREY, PRINTED, THREAD = "GREY-COT-58", "P752FLORAL", "THREAD-1"
 GROSS_PER_UNIT = 0.9  # 450 m grey → 500 m printed
@@ -204,6 +204,46 @@ def test_correction_requires_confirmed_issue():
     note = get_min_by_jwo_id(jid)
     with pytest.raises(ValueError, match="Only a confirmed"):
         v.correct_confirmed_issue(note["id"], _lines(jid)[GREY]["id"], 500, reason="Bundle Size")
+
+
+def test_confirm_over_tolerance_routes_to_pending_approval():
+    """Confirm on Draft with over-BOM qty must set Pending Approval (Approve button visible)."""
+    _seed_stock(GREY, 1000)
+    jid = _jwo()
+    note = get_min_by_jwo_id(jid)
+    lid = _lines(jid)[GREY]["id"]
+    # Revise without relying on refresh alone — write qty then confirm.
+    v.revise_issue_qty(note["id"], lid, 500, reason="Roll / Than Length")
+    # Approve then clear approval to simulate Draft that still has over-tolerance qty
+    # (same state as when Confirm was clicked before refresh_approval_state ran).
+    v.approve_min(note["id"], user_name="mgr")
+    conn = purchase_db._connect()
+    conn.execute(
+        "UPDATE material_issue_notes SET approved_by='', approved_at='', status='Draft' WHERE id=?",
+        (note["id"],),
+    )
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError, match="Pending Approval"):
+        purchase_db.update_min_status(note["id"], "Confirmed")
+    again = purchase_db.get_min_by_number(note["min_number"])
+    assert again["status"] == "Pending Approval"
+    assert int(again.get("approval_required") or 0) == 1
+
+
+def test_cancelled_min_restore_to_draft():
+    jid = _jwo()
+    note = get_min_by_jwo_id(jid)
+    purchase_db.update_min_status(note["id"], "Cancelled")
+    assert purchase_db.get_min_by_number(note["min_number"])["status"] == "Cancelled"
+    purchase_db.update_min_status(note["id"], "Draft")
+    restored = purchase_db.get_min_by_number(note["min_number"])
+    assert restored["status"] == "Draft"
+    # Regenerate also works from Cancelled
+    purchase_db.update_min_status(note["id"], "Cancelled")
+    jwo = purchase_db.get_jwo_by_id(jid)
+    fresh = create_min_for_jwo(jid, jwo["jwo_number"], jwo, jwo.get("lines") or [])
+    assert fresh and fresh["status"] in ("Draft", "Pending Approval")
 
 
 def test_variance_report():

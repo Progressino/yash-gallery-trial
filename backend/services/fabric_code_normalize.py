@@ -189,3 +189,81 @@ def merge_printed_fabric_case_duplicates(*, dry_run: bool = False) -> dict[str, 
     finally:
         conn.close()
     return report
+
+
+def reconcile_printed_checked_vs_reservations(*, dry_run: bool = False) -> dict[str, Any]:
+    """Align checked-stock reserved/available with open SO + Advance reservation rows.
+
+    Open = status Active or JO Created. Physical (checked/passed) is unchanged.
+    available_qty = max(0, physical − reserved). Fixes Free Stock after releases that
+    left JO Created holds invisible to the Release SO Active-only filter.
+    """
+    from ..db import grey_db as gdb
+
+    # Case twins must be collapsed first so physical is on one row.
+    if not dry_run:
+        try:
+            merge_printed_fabric_case_duplicates(dry_run=False)
+        except Exception:
+            _log.exception("merge before reconcile failed")
+
+    conn = gdb._connect()
+    report: dict[str, Any] = {"ok": True, "fixed": 0, "rows": [], "dry_run": dry_run}
+    try:
+        stocks = conn.execute(
+            """SELECT id, fabric_code,
+                      COALESCE(checked_qty,0) checked_qty,
+                      COALESCE(passed_qty,0) passed_qty,
+                      COALESCE(reserved_qty,0) reserved_qty,
+                      COALESCE(available_qty,0) available_qty
+               FROM printed_fabric_checked_stock"""
+        ).fetchall()
+        for s in stocks:
+            uk = str(s["fabric_code"] or "").strip().upper()
+            if not uk:
+                continue
+            held = conn.execute(
+                """SELECT COALESCE(SUM(qty),0) q FROM printed_fabric_reservations
+                   WHERE UPPER(TRIM(fabric_code))=? AND status IN ('Active','JO Created')""",
+                (uk,),
+            ).fetchone()
+            want_reserved = round(float(held["q"] or 0), 3)
+            physical = round(float(s["passed_qty"] or s["checked_qty"] or 0), 3)
+            if physical <= 0:
+                physical = round(float(s["available_qty"] or 0) + float(s["reserved_qty"] or 0), 3)
+            want_available = round(max(0.0, physical - want_reserved), 3)
+            cur_reserved = round(float(s["reserved_qty"] or 0), 3)
+            cur_available = round(float(s["available_qty"] or 0), 3)
+            if abs(cur_reserved - want_reserved) < 0.001 and abs(cur_available - want_available) < 0.001:
+                continue
+            detail = {
+                "fabric_code": str(s["fabric_code"]),
+                "physical": physical,
+                "was_reserved": cur_reserved,
+                "was_available": cur_available,
+                "want_reserved": want_reserved,
+                "want_available": want_available,
+            }
+            report["rows"].append(detail)
+            if dry_run:
+                continue
+            conn.execute(
+                """UPDATE printed_fabric_checked_stock
+                   SET reserved_qty=?, available_qty=?
+                   WHERE id=?""",
+                (want_reserved, want_available, int(s["id"])),
+            )
+            report["fixed"] += 1
+        if not dry_run and report["fixed"]:
+            conn.commit()
+    except Exception as e:
+        _log.exception("reconcile_printed_checked_vs_reservations failed")
+        report["ok"] = False
+        report["error"] = str(e)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        conn.close()
+    return report

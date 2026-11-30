@@ -3388,9 +3388,12 @@ def _bootstrap_ops_pg_from_sqlite() -> None:
 
 
 def _repair_printed_fabric_case_duplicates() -> None:
-    """One-shot repair: coalesce checked-stock rows that differ only by P-Code casing."""
+    """Startup repair: coalesce case-split P-Codes and sync Free/Reserved to open holds."""
     try:
-        from .services.fabric_code_normalize import merge_printed_fabric_case_duplicates
+        from .services.fabric_code_normalize import (
+            merge_printed_fabric_case_duplicates,
+            reconcile_printed_checked_vs_reservations,
+        )
 
         report = merge_printed_fabric_case_duplicates(dry_run=False)
         if report.get("merged"):
@@ -3399,8 +3402,15 @@ def _repair_printed_fabric_case_duplicates() -> None:
                 report["merged"],
                 [g.get("canonical") for g in (report.get("groups") or [])],
             )
+        recon = reconcile_printed_checked_vs_reservations(dry_run=False)
+        if recon.get("fixed"):
+            log.info(
+                "Reconciled reserved/free on %s fabric(s): %s",
+                recon["fixed"],
+                [r.get("fabric_code") for r in (recon.get("rows") or [])[:20]],
+            )
     except Exception:
-        log.exception("printed fabric case-duplicate merge failed")
+        log.exception("printed fabric case-duplicate / reservation reconcile failed")
 
 
 @asynccontextmanager
