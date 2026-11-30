@@ -15,15 +15,30 @@ DWR_MAX_DAYS_SINGLE = 93  # one employee: up to ~3 months for month-wise compari
 REPORT_MAX_DAYS = 62
 
 
+PREV_DAY_APPROVALS_MSG = (
+    "Please verify previous-day pending Tasks/Responsibilities before closing Office Time."
+)
+
+
 class OfficeCloseBlocked(Exception):
     def __init__(self, pending: list[dict]):
         self.pending = pending
+        self.code = "pending_responsibilities"
         names = ", ".join(p["title"] for p in pending[:8])
         more = f" (+{len(pending) - 8} more)" if len(pending) > 8 else ""
         super().__init__(
             f"Update the status of {len(pending)} pending responsibilit"
             f"{'y' if len(pending) == 1 else 'ies'} before Office Close: {names}{more}"
         )
+
+
+class OfficeCloseApprovalBlocked(Exception):
+    """Verifier/linked person still has previous-day (or older) pending verifications."""
+
+    def __init__(self, pending: list[dict]):
+        self.pending = pending
+        self.code = "previous_day_approvals"
+        super().__init__(PREV_DAY_APPROVALS_MSG)
 
 
 def _day_bounds(day: str) -> tuple[str, str]:
@@ -109,6 +124,35 @@ def office_close_pending(employee_id: int, day: str) -> list[dict]:
     return pending
 
 
+def office_close_pending_verifications(employee_id: int, *, as_of: str | None = None) -> list[dict]:
+    """Pending Tasks/Responsibilities verifications for this verifier/linked person
+    whose work date is before today (previous day or older).
+
+    Covers Linked To and approval_employee_id (Verifier) via list_linked_approval_bucket.
+    """
+    today = str(as_of or H.today_ist().isoformat())[:10]
+    out: list[dict] = []
+    for it in H.list_linked_approval_bucket(int(employee_id)):
+        kind = str(it.get("kind") or "responsibility")
+        if kind not in ("responsibility", "one_time"):
+            continue
+        log_date = str(it.get("log_date") or "")[:10]
+        if not log_date or log_date >= today:
+            continue
+        out.append(
+            {
+                "kind": kind,
+                "title": it.get("title") or "",
+                "log_date": log_date,
+                "task_log_id": it.get("task_log_id"),
+                "task_id": it.get("task_id"),
+                "assignee_name": it.get("assignee_name") or "",
+                "status": it.get("status") or "",
+            }
+        )
+    return out
+
+
 def office_close(employee_id: int, *, actor: str = "") -> dict:
     day = H.today_ist().isoformat()
     session = get_office_session(employee_id, day)
@@ -116,6 +160,10 @@ def office_close(employee_id: int, *, actor: str = "") -> dict:
         raise ValueError("Start office time before closing it")
     if session.get("office_close"):
         raise ValueError("Office time is already closed for today")
+    # Critical: previous-day (or older) pending verifications for this verifier/linked person
+    prior = office_close_pending_verifications(int(employee_id), as_of=day)
+    if prior:
+        raise OfficeCloseApprovalBlocked(prior)
     pending = office_close_pending(employee_id, day)
     if pending:
         raise OfficeCloseBlocked(pending)
@@ -317,16 +365,25 @@ def day_time_summary(employee_id: int, day: str, *, conn=None, now: str | None =
             continue
         is_deduct = str(s.get("break_mode") or "") == "deduct" and s.get("ended_at")
         (deduct if is_deduct else plain).append((lo, hi))
-    # Working excludes lunch/tea when a deduct-mode slot covers them (those minutes are free).
-    # Gaps must use the same busy set so "Show free gaps" sums to Free Time.
+    # Working excludes lunch/tea when a deduct-mode slot covers them (attested break).
+    # Free gaps only cover true idle (no timer). Deducted break overlap is Break Time,
+    # not Free Time — so a Responsibility slot is never also listed as a free gap.
     break_holes = _break_intervals(w0, w1)
     busy_for_work = plain + _subtract(deduct, break_holes)
+    busy_for_gaps = plain + deduct  # full timer spans, including deduct overlaps
     working = _union_seconds(busy_for_work)
     if office_seconds:
         working = min(working, office_seconds)
-    gaps = free_time_gaps(o_start, o_end, busy_for_work) if office_seconds else []
-    free_seconds = max(0, office_seconds - working) if office_seconds else sum(g["seconds"] for g in gaps)
-    break_seconds = 0
+    timed_seconds = _union_seconds(
+        [(max(a, w0), min(b, w1)) for a, b in busy_for_gaps if min(b, w1) > max(a, w0)]
+    )
+    if office_seconds:
+        timed_seconds = min(timed_seconds, office_seconds)
+    break_seconds = max(0, timed_seconds - working)
+    gaps = free_time_gaps(o_start, o_end, busy_for_gaps) if office_seconds else []
+    free_seconds = (
+        max(0, office_seconds - timed_seconds) if office_seconds else sum(g["seconds"] for g in gaps)
+    )
     return {
         "employee_id": int(employee_id),
         "work_date": day,

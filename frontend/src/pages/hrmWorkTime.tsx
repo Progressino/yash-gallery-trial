@@ -233,15 +233,21 @@ export function SlotList({
 // ── Office time header (Employee Check) ──────────────────────────────────────
 
 export function OfficeTimeBar({
-  employeeId, summary, isToday, canAct, onChanged,
+  employeeId, summary, isToday, canAct, onChanged, onOpenApprovals,
 }: {
   employeeId: number
   summary: any
   isToday: boolean
   canAct: boolean
   onChanged: () => void
+  onOpenApprovals?: () => void
 }) {
-  const [pending, setPending] = useState<{ message: string; items: any[] } | null>(null)
+  const [pending, setPending] = useState<{
+    message: string
+    items: any[]
+    code?: string
+    openApprovals?: boolean
+  } | null>(null)
   const [showGaps, setShowGaps] = useState(false)
   const [leaveOpen, setLeaveOpen] = useState(false)
   const s = summary || {}
@@ -262,7 +268,13 @@ export function OfficeTimeBar({
     },
     onError: (e: any) => {
       if (e?.response?.status === 409) {
-        setPending({ message: e.response.data?.detail || 'Pending responsibilities', items: e.response.data?.pending || [] })
+        const d = e.response.data || {}
+        setPending({
+          message: d.detail || 'Pending responsibilities',
+          items: d.pending || [],
+          code: d.code,
+          openApprovals: !!d.open_approvals,
+        })
         return
       }
       alert(errMsg(e, 'Could not close office time'))
@@ -293,7 +305,7 @@ export function OfficeTimeBar({
           {Number(s.break_seconds) > 0 && <Stat label="Lunch/Tea Break" value={fmtHM(s.break_seconds)} />}
         </div>
         <p className="text-[10px] text-gray-400">
-          Free time = office time − working time. Listed free gaps use the same busy intervals (lunch/tea overlap on deduct slots counts as free), so gap totals match Free Time.
+          Free time = office idle with no timer. Lunch/tea deducted from a running Responsibility counts as Break, not Free — so the same interval is never Free and worked at once.
         </p>
         {(s.free_gaps || []).length > 0 && (
           <button type="button" onClick={() => setShowGaps(v => !v)} className="text-xs text-blue-600 underline">
@@ -318,10 +330,35 @@ export function OfficeTimeBar({
       {pending && (
         <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
           <p className="font-semibold">Office Close blocked</p>
-          <p className="text-xs mt-0.5">Update the status of these responsibilities first:</p>
-          <ul className="list-disc ml-5 mt-1 text-xs">
-            {pending.items.map((p: any, i: number) => <li key={i}>{p.title}{p.frequency ? ` (${p.frequency})` : ''}</li>)}
-          </ul>
+          <p className="text-xs mt-0.5">{pending.message}</p>
+          {pending.openApprovals ? (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="px-3 py-1.5 bg-[#002B5B] text-white rounded-lg text-xs font-medium"
+                onClick={() => { setPending(null); onOpenApprovals?.() }}
+              >
+                Open Approvals
+              </button>
+              {pending.items.length > 0 && (
+                <ul className="list-disc ml-5 text-xs w-full">
+                  {pending.items.slice(0, 12).map((p: any, i: number) => (
+                    <li key={i}>
+                      {p.log_date ? `${p.log_date} · ` : ''}{p.title}
+                      {p.assignee_name ? ` (${p.assignee_name})` : ''}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ) : (
+            <>
+              <p className="text-xs mt-0.5">Update the status of these responsibilities first:</p>
+              <ul className="list-disc ml-5 mt-1 text-xs">
+                {pending.items.map((p: any, i: number) => <li key={i}>{p.title}{p.frequency ? ` (${p.frequency})` : ''}</li>)}
+              </ul>
+            </>
+          )}
         </div>
       )}
       {leaveOpen && <LeaveModal employeeId={employeeId} onClose={() => setLeaveOpen(false)} onSaved={onChanged} />}
@@ -695,7 +732,7 @@ export function DwrReport({ employeeId, departmentId, from: fromProp, to: toProp
             <span>Time by activity (month-wise){filtered ? ' · filtered' : ''}</span>
             <span className="font-normal text-gray-400">Click a row to see its total</span>
           </div>
-          <div className="overflow-x-auto">
+          <div className="hrm-sticky-scroll">
             <table className="w-full text-xs">
               <thead className="text-gray-400 uppercase">
                 <tr>
@@ -737,7 +774,7 @@ export function DwrReport({ employeeId, departmentId, from: fromProp, to: toProp
             <span className="px-1 rounded bg-blue-200 text-blue-900">HOD edited</span>
           </span>
         </div>
-        <div className="overflow-x-auto">
+        <div className="hrm-sticky-scroll">
           <table className="w-full text-sm">
             <thead className="text-gray-400 text-xs uppercase bg-gray-50">
               <tr>
@@ -891,10 +928,10 @@ export function WorkingHoursReport({ employeeId, departmentId, from: fromProp, t
       </div>
       <p className="text-[11px] text-gray-500">
         Working Hours count each minute once (overlapping items are not double-counted) and never exceed Office Time.
-        Free Time = Office Time − Working Hours. Lunch and tea count as free time when no work was recorded in that window.
+        Free Time is office idle with no timer. Lunch/tea deducted from a running item is Break Time, not Free Time.
       </p>
       {emps.length > 1 && (
-        <div className="bg-white rounded-xl border overflow-x-auto">
+        <div className="bg-white rounded-xl border hrm-sticky-scroll">
           <table className="w-full text-sm">
             <thead className="text-gray-400 text-xs uppercase bg-gray-50">
               <tr>
@@ -919,7 +956,7 @@ export function WorkingHoursReport({ employeeId, departmentId, from: fromProp, t
           </table>
         </div>
       )}
-      <div className="bg-white rounded-xl border overflow-x-auto">
+      <div className="bg-white rounded-xl border hrm-sticky-scroll">
         <table className="w-full text-sm">
           <thead className="text-gray-400 text-xs uppercase bg-gray-50">
             <tr>
@@ -1013,7 +1050,7 @@ export function AttendanceReport({ employeeId, departmentId, from, to }: { emplo
         </div>
       ))}
       {one && (
-        <div className="bg-white rounded-xl border overflow-x-auto">
+        <div className="bg-white rounded-xl border hrm-sticky-scroll">
           <table className="w-full text-xs">
             <thead className="bg-gray-50 text-gray-500">
               <tr>

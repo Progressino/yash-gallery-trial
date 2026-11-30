@@ -4221,21 +4221,8 @@ def approve_task_log(
         and int(approver_col) == int(linked_employee_id)
     ):
         linked = approver_col
-    # Window: still open if (a) work date within task_date..+2 IST days, OR
-    # (b) approval_sent_at / marked_at within the last 48 hours. Avoids false
-    # "Approval window closed" when the request was only just sent.
-    # Reject (Cancelled) stays allowed after the window so verifiers can clear
-    # stuck items from the Approvals bucket; Approve remains windowed.
-    if action != "Cancelled" and not allow_override and not in_task_action_window(row["log_date"]):
-        keys = row.keys()
-        sent = str(
-            (row["approval_sent_at"] if "approval_sent_at" in keys else "")
-            or (row["marked_at"] if "marked_at" in keys else "")
-            or ""
-        )
-        if not sent or sent < _approval_cutoff_ts():
-            conn.close()
-            return "window_closed"
+    # Verification requests stay pending until an explicit Approve/Reject.
+    # No calendar or 48-hour window closes Approve (or Reject).
 
     new_status = row["status"]
     if action == "Cancelled":
@@ -7070,100 +7057,23 @@ def process_one_time_auto_pause(*, actor: str = "system-3h") -> dict:
     return {"ok": True, "auto_paused": paused_n, "as_of": now}
 
 
-# ── Approval auto-closure (2 days after sent) ────────────────────────────────
+# ── Approval auto-closure (disabled) ─────────────────────────────────────────
+# Pending verification requests must remain until an explicit Approve/Reject.
+# Kept as a no-op so schedulers / callers stay safe without mutating history.
 
-APPROVAL_AUTO_CLOSE_HOURS = 48
+APPROVAL_AUTO_CLOSE_HOURS = 48  # legacy constant; no longer applied
 AUTO_APPROVE_ACTOR = "system-auto-approve"
 
 
 def _approval_cutoff_ts(now: str | None = None) -> str:
+    """Legacy helper retained for callers/tests; auto-closure no longer uses it."""
     base = _ts(now) if now else now_ist().replace(tzinfo=None)
     return (base - timedelta(hours=APPROVAL_AUTO_CLOSE_HOURS)).strftime(_TS_FMT)
 
 
 def process_approval_auto_closures(*, now: str | None = None, actor: str = AUTO_APPROVE_ACTOR) -> dict:
-    """Auto-approve items the approver left untouched for 2 days after they were sent.
-
-    Only rows still awaiting approval are touched — manual Approved/Cancelled/Rejected
-    decisions are never overwritten.
-    """
-    cutoff = _approval_cutoff_ts(now)
-    stamp = now or _now_iso()
-    conn = _connect()
-    logs = conn.execute(
-        """
-        SELECT id, log_date, status,
-               COALESCE(NULLIF(approval_sent_at,''), marked_at, '') AS sent_at,
-               responsibility_id
-        FROM task_logs
-        WHERE approval_status='Pending' AND status IN ('Done','Partial','N/A')
-          AND COALESCE(NULLIF(approval_sent_at,''), marked_at, '') != ''
-          AND COALESCE(NULLIF(approval_sent_at,''), marked_at) <= ?
-        """,
-        (cutoff,),
-    ).fetchall()
-    for lg in logs:
-        # N/A left untouched → auto-close (Rejected) so it leaves the Approvals bucket.
-        # Done/Partial → Auto-Approved as before.
-        if str(lg["status"] or "") == "N/A":
-            conn.execute(
-                """UPDATE task_logs SET status='Pending', approval_status='Rejected',
-                   approved_by=?, approved_at=?,
-                   remarks=COALESCE(NULLIF(remarks,''), 'Auto-closed: no verifier action within 48 hours')
-                   WHERE id=? AND approval_status='Pending'""",
-                (actor, stamp, int(lg["id"])),
-            )
-            audit_action, new_val = "auto_closed", "Rejected"
-        else:
-            conn.execute(
-                """UPDATE task_logs SET approval_status='Auto-Approved', approved_by=?, approved_at=?
-                   WHERE id=? AND approval_status='Pending'""",
-                (actor, stamp, int(lg["id"])),
-            )
-            audit_action, new_val = "auto_approved", "Auto-Approved"
-        conn.execute(
-            "UPDATE task_approval_notifications SET is_read=1 WHERE task_log_id=?",
-            (int(lg["id"]),),
-        )
-        write_task_audit(
-            "task_log",
-            int(lg["id"]),
-            audit_action,
-            old_value="Pending",
-            new_value=new_val,
-            actor=actor,
-            notes=f"No action by linked person within 2 days (sent {lg['sent_at']}, log_date={lg['log_date']})",
-            conn=conn,
-        )
-    tasks = conn.execute(
-        """
-        SELECT id, completed_at FROM one_time_tasks
-        WHERE active=1 AND status IN ('Done','Completed')
-          AND IFNULL(completed_at,'') != '' AND completed_at <= ?
-        """,
-        (cutoff,),
-    ).fetchall()
-    for t in tasks:
-        conn.execute(
-            """UPDATE one_time_tasks
-               SET status='Approved', approved_at=?, approved_by=?, auto_approved=1,
-                   approval_notes='Auto-approved: no approver action within 2 days', updated_at=?
-               WHERE id=? AND status IN ('Done','Completed')""",
-            (stamp, actor, stamp, int(t["id"])),
-        )
-        write_task_audit(
-            "one_time_task",
-            int(t["id"]),
-            "auto_approved",
-            old_value="Done",
-            new_value="Approved",
-            actor=actor,
-            notes=f"No approver action within 2 days (sent {t['completed_at']})",
-            conn=conn,
-        )
-    conn.commit()
-    conn.close()
-    return {"ok": True, "auto_approved": len(logs) + len(tasks), "task_logs": len(logs), "one_time_tasks": len(tasks)}
+    """No-op: do not auto-approve, auto-reject, or remove pending verification requests."""
+    return {"ok": True, "auto_approved": 0, "task_logs": 0, "one_time_tasks": 0, "disabled": True}
 
 
 # ── One-time task Hold / auto-resume ─────────────────────────────────────────

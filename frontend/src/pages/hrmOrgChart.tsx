@@ -350,7 +350,7 @@ export function OrgChart({
         }
         .org-chart > ul::before { display: none; }
       `}</style>
-      <div className="org-chart overflow-x-auto pb-2">
+      <div className="org-chart hrm-sticky-scroll pb-2">
         <ul className="w-max min-w-full">
           <Box
             node={tree}

@@ -1151,11 +1151,8 @@ def post_approve_task_log(log_id: int, body: TaskApproveIn, request: Request):
     if ok == "not_pending":
         raise HTTPException(409, "Task is not awaiting linked approval")
     if ok == "window_closed":
-        raise HTTPException(
-            409,
-            "Approval window closed — the work date is older than 2 days and the request "
-            "was sent more than 48 hours ago. You can still Reject to clear it from your Approvals bucket.",
-        )
+        # Legacy path — approve_task_log no longer returns window_closed.
+        raise HTTPException(409, "This verification request can no longer be updated")
     if ok == "invalid_action":
         raise HTTPException(400, "action must be Approved or Cancelled")
     if ok == "bad_pct":
@@ -2389,8 +2386,14 @@ def get_office_close_check(employee_id: int, request: Request):
     scope = _scope_from_request(request)
     if not (scope.employee_id and int(scope.employee_id) == int(employee_id)):
         assert_employee_in_scope(scope, employee_id)
-    pending = hrm_worktime.office_close_pending(employee_id, today_ist().isoformat())
-    return {"can_close": not pending, "pending": pending}
+    day = today_ist().isoformat()
+    pending = hrm_worktime.office_close_pending(employee_id, day)
+    prior = hrm_worktime.office_close_pending_verifications(employee_id, as_of=day)
+    return {
+        "can_close": not pending and not prior,
+        "pending": pending,
+        "pending_verifications": prior,
+    }
 
 
 @router.post("/office/start")
@@ -2411,10 +2414,20 @@ def post_office_close(body: OfficeActionIn, request: Request):
     _, name = _recorder_from_request(request)
     try:
         return hrm_worktime.office_close(emp, actor=name)
+    except hrm_worktime.OfficeCloseApprovalBlocked as e:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": str(e),
+                "code": e.code,
+                "pending": e.pending,
+                "open_approvals": True,
+            },
+        )
     except hrm_worktime.OfficeCloseBlocked as e:
         return JSONResponse(
             status_code=409,
-            content={"detail": str(e), "pending": e.pending},
+            content={"detail": str(e), "code": e.code, "pending": e.pending},
         )
     except ValueError as e:
         raise HTTPException(400, str(e)) from e

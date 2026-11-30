@@ -1918,6 +1918,7 @@ export default function HRM() {
                 isToday={dayCheck.check_date === todayIst()}
                 canAct={(Number(scope?.employee_id) > 0 && Number(checkEmp) === Number(scope?.employee_id)) || canEditAssignments}
                 onChanged={() => { invalidateDwr(); invalidateTaskMetrics(); qc.invalidateQueries({ queryKey: ['hrm-working-hours'] }) }}
+                onOpenApprovals={() => setTab('approvals')}
               />
               {dayCheck.on_leave && (
                 <div className="bg-slate-100 border border-slate-300 rounded-xl px-4 py-2 text-sm text-slate-700">
@@ -2221,8 +2222,7 @@ export default function HRM() {
             </div>
           )}
           <p className="text-[11px] text-gray-400">
-            Approval window for Approve: work date + 2 IST days, or within 48 hours of when the request was sent.
-            After that window, use Reject (with a reason) to clear the item from your Approvals bucket. Expired N/A items are also auto-closed after 48 hours.
+            Verification requests stay in Approvals until you Approve or Reject — including N/A marks. Nothing auto-expires after 48 hours.
           </p>
         </div>
         )
@@ -2531,7 +2531,8 @@ export default function HRM() {
                   <span>👤 {empName}</span>
                   <span className="text-blue-200 text-xs">{resps[0]?.department_name || ''} · {resps.length} tasks</span>
                 </div>
-                <table className="w-full text-sm">
+                <div className="hrm-sticky-scroll">
+                <table className="w-full text-sm min-w-[900px]">
                   <thead className="text-gray-400 text-xs uppercase bg-gray-50">
                     <tr><th className="text-left px-4 py-2">Task</th><th className="text-left px-4 py-2">Description</th><th className="text-left px-4 py-2">Frequency</th><th className="text-left px-4 py-2">Linked Person</th><th className="text-left px-4 py-2">Backup</th><th className="text-left px-4 py-2">Priority</th><th className="text-left px-4 py-2">Added By</th><th className="px-4 py-2"></th></tr>
                   </thead>
@@ -2680,6 +2681,7 @@ export default function HRM() {
                     ))}
                   </tbody>
                 </table>
+                </div>
               </div>
             ))}
               </>
@@ -2835,7 +2837,8 @@ export default function HRM() {
               </select>
               <input placeholder="Assigned By" value={taskAssignedByFilter} onChange={e => setTaskAssignedByFilter(e.target.value)} className="border rounded px-2 py-1" />
             </div>
-            <table className="w-full text-sm">
+            <div className="hrm-sticky-scroll">
+            <table className="w-full text-sm min-w-[900px]">
               <thead className="text-gray-400 text-xs uppercase bg-gray-50">
                 <tr>
                   <th className="text-left px-4 py-2">Task</th>
@@ -2946,6 +2949,7 @@ export default function HRM() {
                 ))}
               </tbody>
             </table>
+            </div>
             {filteredTasks.length === 0 && (
               <p className="text-center text-gray-400 py-8 text-sm">No one-time tasks yet.</p>
             )}
@@ -3043,7 +3047,7 @@ export default function HRM() {
                   <span>○ Pending</span><span>✅ Done</span><span>⚠️ Partial</span><span>❌ Missed</span><span>🔴 Blocked</span><span>🏖 Leave</span><span>— N/A</span>
                 </div>
               </div>
-              <div className="overflow-x-auto">
+              <div className="hrm-sticky-scroll">
                 <table className="text-xs w-full">
                   <thead>
                     <tr className="bg-gray-50 border-b">
@@ -3433,7 +3437,7 @@ export default function HRM() {
             </div>
           )}
 
-          <div className="bg-white rounded-xl border overflow-x-auto">
+          <div className="bg-white rounded-xl border hrm-sticky-scroll">
             <table className="w-full text-sm min-w-[720px]">
               <thead className="bg-gray-50 text-xs text-gray-500">
                 <tr>
@@ -3747,7 +3751,7 @@ export default function HRM() {
             <div className="px-4 py-3 bg-[#002B5B] text-white flex justify-between items-center flex-wrap gap-2">
               <h3 className="font-semibold">{t(lang, 'taskReport')}</h3>
             </div>
-            <div className="overflow-x-auto">
+            <div className="hrm-sticky-scroll">
               <table className="w-full text-xs">
                 <thead className="bg-gray-50 text-gray-500">
                   <tr>

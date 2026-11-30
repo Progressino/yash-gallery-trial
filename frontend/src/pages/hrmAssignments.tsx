@@ -731,7 +731,7 @@ export function WorkTrackerTab({ employeeId, showHodInbox, depts }: { employeeId
         <button type="button" onClick={() => refetch()} className="px-2 py-1 border rounded text-gray-600">Refresh</button>
       </div>
 
-      <div className="bg-white rounded-xl border overflow-x-auto">
+      <div className="bg-white rounded-xl border hrm-sticky-scroll">
         <table className="w-full text-sm min-w-[1250px]">
           <thead className="text-gray-400 text-xs uppercase bg-gray-50">
             <tr>

@@ -203,15 +203,15 @@ def test_free_time_union_no_double_count():
     assert sum(g["seconds"] for g in gaps) == (60 + 150 + 180) * 60
 
 
-def test_free_gaps_match_free_seconds_with_deduct_break(hrm, clock):
-    """Deduct-mode lunch overlap is free time and must appear in free_gaps."""
+def test_free_gaps_exclude_deduct_break_overlap(hrm, clock):
+    """Deduct lunch is Break, not Free — free_gaps only cover idle with no timer."""
     a, _, _ = _emps(hrm)
     tid = hrm.create_one_time_task({"employee_id": a, "title": "Long stretch"})
     clock.t = f"{DAY} 09:00:00"
     hrm_worktime.office_start(a)
     clock.t = f"{DAY} 18:00:00"
     hrm_worktime.office_close(a)
-    # Slot 12:00–14:00 with lunch deducted → 30m lunch is free, not working.
+    # Slot 12:00–14:00 with lunch deducted → 30m lunch is Break, not Free.
     conn = hrm._connect()
     conn.execute(
         """INSERT INTO hrm_time_slots(
@@ -225,9 +225,15 @@ def test_free_gaps_match_free_seconds_with_deduct_break(hrm, clock):
     out = hrm_worktime.day_time_summary(a, DAY, now=f"{DAY} 18:00:00")
     gap_sum = sum(int(g["seconds"]) for g in out["free_gaps"])
     assert out["free_seconds"] == gap_sum
-    assert out["free_seconds"] == out["office_seconds"] - out["working_seconds"]
-    # Working = 90m (2h − 30m lunch); free includes that 30m plus other idle gaps.
     assert out["working_seconds"] == 90 * 60
+    assert out["break_seconds"] == 30 * 60
+    assert out["office_seconds"] == out["working_seconds"] + out["free_seconds"] + out["break_seconds"]
+    # Lunch window must not appear inside a free gap.
+    lunch_hits = [
+        g for g in out["free_gaps"]
+        if g["start"] < f"{DAY} 13:30:00" and g["end"] > f"{DAY} 13:00:00"
+    ]
+    assert lunch_hits == []
 
 
 def test_working_hours_report(hrm, clock):
@@ -250,8 +256,8 @@ def test_working_hours_report(hrm, clock):
 # ── Approval auto-closure ────────────────────────────────────────────────────
 
 
-def test_reject_still_allowed_after_approval_window(hrm, clock, monkeypatch):
-    """Linked verifier can Reject after 48h to clear Approvals; Approve stays blocked."""
+def test_approve_and_reject_remain_after_48h(hrm, clock, monkeypatch):
+    """Approve and Reject stay available after 48h / past the old action window."""
     from datetime import date as _date, timedelta as _td
 
     def _real_window(task_date: str, *, as_of=None) -> bool:
@@ -262,7 +268,6 @@ def test_reject_still_allowed_after_approval_window(hrm, clock, monkeypatch):
         today = as_of or _date.fromisoformat(clock.t[:10])
         return d <= today <= d + _td(days=2)
 
-    # Fixture forces the window open — use a real date window for this case.
     monkeypatch.setattr(hrm_db, "in_task_action_window", _real_window)
 
     a, _, boss = _emps(hrm)
@@ -278,40 +283,29 @@ def test_reject_still_allowed_after_approval_window(hrm, clock, monkeypatch):
     )
     conn.commit()
     conn.close()
-    # Far past the 48h / +2 day window
     clock.t = "2026-09-10 12:00:00"
     assert hrm.approve_task_log(
         log_id, actor="Boss C", linked_employee_id=boss, action="Approved", achievement_pct=100
-    ) == "window_closed"
-    assert hrm.approve_task_log(
-        log_id, actor="Boss C", linked_employee_id=boss, action="Cancelled", notes="Clear bucket"
     ) is True
 
 
-def test_auto_approve_after_two_days_keeps_manual(hrm, clock):
+def test_approval_auto_closure_disabled(hrm, clock):
     a, _, boss = _emps(hrm)
     r1 = _resp(a, linked_to_employee_id=boss)
     r2 = _resp(a, linked_to_employee_id=boss)
     hrm.mark_task(r1, DAY, "Done", "Worker A", allow_override=True)
-    hrm.mark_task(r2, DAY, "Done", "Worker A", allow_override=True)
-    conn = hrm._connect()
-    log2 = conn.execute("SELECT id FROM task_logs WHERE responsibility_id=?", (r2,)).fetchone()["id"]
-    conn.close()
-    assert hrm.approve_task_log(log2, actor="Boss C", linked_employee_id=boss, action="Cancelled") is True
+    hrm.mark_task(r2, DAY, "N/A", "Worker A", allow_override=True)
 
-    assert hrm.process_approval_auto_closures(now=f"{DAY} 12:00:00")["auto_approved"] == 0
     out = hrm.process_approval_auto_closures(now="2026-08-27 10:00:00")
-    assert out["task_logs"] == 1
+    assert out["auto_approved"] == 0
+    assert out.get("disabled") is True
     conn = hrm._connect()
     s1 = conn.execute("SELECT approval_status FROM task_logs WHERE responsibility_id=?", (r1,)).fetchone()[0]
-    s2 = conn.execute("SELECT approval_status FROM task_logs WHERE responsibility_id=?", (r2,)).fetchone()[0]
-    audit = conn.execute(
-        "SELECT COUNT(*) FROM hrm_task_audit WHERE action LIKE 'auto_approve%'"
-    ).fetchone()[0]
+    s2 = conn.execute("SELECT approval_status, status FROM task_logs WHERE responsibility_id=?", (r2,)).fetchone()
     conn.close()
-    assert s1 == "Auto-Approved"
-    assert s2 == "Cancelled"
-    assert audit >= 1
+    assert s1 == "Pending"
+    assert s2[0] == "Pending"
+    assert s2[1] == "N/A"
 
 
 # ── Schedule rules + Sunday/holiday/leave shift ──────────────────────────────
@@ -521,3 +515,57 @@ def test_import_linked_person_validated(hrm):
     conn.close()
     assert row["linked_to_employee_id"] == boss
     assert row["schedule_rule"] == "2nd Saturday"
+
+
+def test_office_close_blocks_previous_day_pending_verifications(hrm, clock):
+    """Verifier cannot close Office Time while older pending approvals remain."""
+    a, _, boss = _emps(hrm)
+    rid = _resp(a, linked_to_employee_id=boss)
+    prev = "2026-08-24"
+    hrm.mark_task(rid, prev, "Done", "Worker A", allow_override=True)
+    clock.t = f"{DAY} 09:00:00"
+    hrm_worktime.office_start(boss, actor="Boss C")
+    prior = hrm_worktime.office_close_pending_verifications(boss, as_of=DAY)
+    assert any(p["log_date"] == prev for p in prior)
+    with pytest.raises(hrm_worktime.OfficeCloseApprovalBlocked) as exc:
+        hrm_worktime.office_close(boss, actor="Boss C")
+    assert str(exc.value) == hrm_worktime.PREV_DAY_APPROVALS_MSG
+    assert exc.value.code == "previous_day_approvals"
+    # Clear the pending verification, then Office Close succeeds.
+    conn = hrm._connect()
+    log_id = conn.execute(
+        "SELECT id FROM task_logs WHERE responsibility_id=? AND log_date=?", (rid, prev)
+    ).fetchone()["id"]
+    conn.close()
+    assert hrm.approve_task_log(
+        log_id, actor="Boss C", linked_employee_id=boss, action="Approved", achievement_pct=100
+    ) is True
+    out = hrm_worktime.office_close(boss, actor="Boss C")
+    assert out["office_close"]
+
+
+def test_tea_break_not_free_when_timer_running(hrm, clock):
+    """Timer through tea with break_mode=deduct: tea is Break, not a Free gap."""
+    a, _, _ = _emps(hrm)
+    tid = hrm.create_one_time_task({"employee_id": a, "title": "Photoshoot"})
+    clock.t = f"{DAY} 09:00:00"
+    hrm_worktime.office_start(a)
+    clock.t = f"{DAY} 18:00:00"
+    hrm_worktime.office_close(a)
+    conn = hrm._connect()
+    conn.execute(
+        """INSERT INTO hrm_time_slots(
+            entity_type, entity_id, employee_id, log_date, started_at, ended_at,
+            duration_seconds, break_mode, break_deduct_seconds, source)
+           VALUES ('task',?,?,?,?,?,?, 'deduct', 900, 'timer')""",
+        (tid, a, DAY, f"{DAY} 15:45:00", f"{DAY} 17:00:00", 4500),
+    )
+    conn.commit()
+    conn.close()
+    out = hrm_worktime.day_time_summary(a, DAY, now=f"{DAY} 18:00:00")
+    # Mid-tea (16:05) must not lie inside a Free gap while the timer is running.
+    mid_tea = f"{DAY} 16:05:00"
+    tea_free = [g for g in out["free_gaps"] if g["start"] <= mid_tea < g["end"]]
+    assert tea_free == []
+    assert out["break_seconds"] >= 800
+    assert out["office_seconds"] == out["working_seconds"] + out["free_seconds"] + out["break_seconds"]
