@@ -75,6 +75,7 @@ interface IssueNote {
   remarks?: string
   approval_required?: number
   approved_by?: string
+  approved_at?: string
   lines: MINLine[]
 }
 interface GRN { id: number; grn_number: string; grn_date: string; grn_type: string; party_name: string; status: string; total_value: number; reference_number?: string; challan_no?: string; invoice_no?: string; lines: GRNLine[] }
