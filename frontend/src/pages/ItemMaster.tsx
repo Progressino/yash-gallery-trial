@@ -211,6 +211,19 @@ export default function ItemMaster() {
   const deleteItemMut = useMutation({
     mutationFn: (id: number) => api.delete(`/items/${id}`),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['items'] }),
+    onError: (e: any) => {
+      const msg = e?.response?.data?.detail || e?.message || 'Delete failed'
+      alert(typeof msg === 'string' ? msg : 'Delete failed — item has existing references. Use Deactivate for duplicates.')
+    },
+  })
+  const deactivateItemMut = useMutation({
+    mutationFn: ({ id, reason }: { id: number; reason: string }) =>
+      api.post(`/items/${id}/deactivate`, { reason }),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['items'] })
+      alert(`Deactivated. New code: ${res?.data?.item_code || '(updated)'}`)
+    },
+    onError: (e: any) => alert(e?.response?.data?.detail || 'Deactivate failed'),
   })
 
   const updateItemMut = useMutation({
@@ -1043,9 +1056,24 @@ export default function ItemMaster() {
                                   Edit
                                 </button>
                                 <button
-                                  onClick={e => { e.stopPropagation(); if (confirm(`Delete ${item.item_code}?`)) deleteItemMut.mutate(item.id) }}
+                                  onClick={e => {
+                                    e.stopPropagation()
+                                    if (!confirm(`Delete ${item.item_code}? This fails if the item has BOM, stock history, or warehouse references.`)) return
+                                    deleteItemMut.mutate(item.id)
+                                  }}
                                   className="text-red-400 hover:text-red-600 text-xs px-2 py-1 rounded hover:bg-red-50 transition-colors">
                                   Delete
+                                </button>
+                                <button
+                                  onClick={e => {
+                                    e.stopPropagation()
+                                    const reason = window.prompt('Deactivate reason (keeps history; hides from normal pickers):', 'Duplicate fabric code') || ''
+                                    if (!reason.trim()) return
+                                    if (!confirm(`Deactivate ${item.item_code}? Code will be renamed with -INACTIVE- suffix.`)) return
+                                    deactivateItemMut.mutate({ id: item.id, reason: reason.trim() })
+                                  }}
+                                  className="text-amber-600 hover:text-amber-800 text-xs px-2 py-1 rounded hover:bg-amber-50 transition-colors">
+                                  Deactivate
                                 </button>
                               </div>
                             </td>

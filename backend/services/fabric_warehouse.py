@@ -751,45 +751,82 @@ def doc_link(row: Dict[str, Any]) -> Dict[str, str]:
 def _grey_stock_rows(
     grey: Optional[sqlite3.Connection], needle: str, *, include_zero: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Grey checked stock (fabric_checked_stock) + tracker receipts still awaiting QC."""
+    """Grey checked stock (fabric_checked_stock) + tracker receipts still awaiting QC.
+
+    Rows that differ only by casing are coalesced. Tracker receipts already covered by
+    fabric_check_log / fabric_checked_stock are not double-counted as Pending Unchecked.
+    """
     names: Dict[str, str] = {}
     checked: Dict[str, Dict[str, float]] = {}
+    canon: Dict[str, str] = {}
     for r in _rows(grey, "SELECT * FROM fabric_checked_stock"):
         c = _norm(r["fabric_code"])
         if not c:
             continue
-        names[c] = r["fabric_name"] or ""
+        uk = c.upper()
+        canon.setdefault(uk, c)
+        names[uk] = r["fabric_name"] or names.get(uk) or c
         reserved = _f(r["reserved_qty"])
         avail = _f(r["available_qty"])
-        checked[c] = {"checked": round(avail + reserved, 3), "reserved": round(reserved, 3),
-                      "free": round(max(avail, 0.0), 3)}
+        bucket = checked.setdefault(uk, {"checked": 0.0, "reserved": 0.0, "free": 0.0})
+        bucket["checked"] = round(bucket["checked"] + avail + reserved, 3)
+        bucket["reserved"] = round(bucket["reserved"] + reserved, 3)
+        bucket["free"] = round(bucket["free"] + max(avail, 0.0), 3)
     received: Dict[str, float] = {}
     for r in _rows(
         grey,
-        """SELECT TRIM(material_code) AS c, MAX(material_name) AS n, SUM(COALESCE(received_qty,0)) AS q
-           FROM grey_tracker GROUP BY TRIM(material_code)""",
+        """SELECT UPPER(TRIM(material_code)) AS uk, MAX(TRIM(material_code)) AS c,
+                  MAX(material_name) AS n, SUM(COALESCE(received_qty,0)) AS q
+           FROM grey_tracker GROUP BY UPPER(TRIM(material_code))""",
     ):
-        if r["c"]:
-            received[str(r["c"])] = _f(r["q"])
-            names.setdefault(str(r["c"]), r["n"] or "")
+        uk = str(r["uk"] or "").upper()
+        if not uk:
+            continue
+        received[uk] = _f(r["q"])
+        canon.setdefault(uk, str(r["c"] or uk))
+        names.setdefault(uk, r["n"] or canon[uk])
     logged: Dict[str, float] = {}
     for r in _rows(
         grey,
-        """SELECT TRIM(fabric_code) AS c, SUM(COALESCE(passed_qty,0)+COALESCE(rejected_qty,0)) AS q
-           FROM fabric_check_log GROUP BY TRIM(fabric_code)""",
+        """SELECT UPPER(TRIM(fabric_code)) AS uk,
+                  SUM(COALESCE(passed_qty,0)+COALESCE(rejected_qty,0)) AS q
+           FROM fabric_check_log GROUP BY UPPER(TRIM(fabric_code))""",
     ):
-        if r["c"]:
-            logged[str(r["c"])] = _f(r["q"])
+        uk = str(r["uk"] or "").upper()
+        if uk:
+            logged[uk] = _f(r["q"])
+    # Tracker QC Pass/Closed without check_log still counts as checked for pending calc.
+    tracker_passed: Dict[str, float] = {}
+    for r in _rows(
+        grey,
+        """SELECT UPPER(TRIM(material_code)) AS uk, SUM(COALESCE(passed_qty,0)) AS q
+           FROM grey_tracker
+           WHERE COALESCE(passed_qty,0) > 0.001
+             AND (
+               UPPER(TRIM(COALESCE(qc_status,''))) IN ('PASS','QC DONE','PARTIAL PASS')
+               OR UPPER(TRIM(COALESCE(status,''))) IN ('CLOSED','QC DONE')
+             )
+           GROUP BY UPPER(TRIM(material_code))""",
+    ):
+        uk = str(r["uk"] or "").upper()
+        if uk:
+            tracker_passed[uk] = _f(r["q"])
     out: List[Dict[str, Any]] = []
-    for c in sorted(set(checked) | set(received)):
-        if needle and needle not in c.lower() and needle not in names.get(c, "").lower():
+    for uk in sorted(set(checked) | set(received) | set(tracker_passed)):
+        c = canon.get(uk) or uk
+        if needle and needle not in c.lower() and needle not in names.get(uk, "").lower():
             continue
-        ck = checked.get(c, {"checked": 0.0, "reserved": 0.0, "free": 0.0})
-        unch = round(max(received.get(c, 0.0) - logged.get(c, 0.0), 0.0), 3)
+        ck = checked.get(uk, {"checked": 0.0, "reserved": 0.0, "free": 0.0})
+        covered = max(logged.get(uk, 0.0), tracker_passed.get(uk, 0.0), ck["checked"])
+        unch = round(max(received.get(uk, 0.0) - covered, 0.0), 3)
+        # If tracker passed but fabric_checked_stock empty, surface those as checked free.
+        if ck["checked"] <= _EPS and tracker_passed.get(uk, 0.0) > _EPS:
+            tp = tracker_passed[uk]
+            ck = {"checked": tp, "reserved": 0.0, "free": tp}
         if ck["checked"] <= _EPS and unch <= _EPS and not include_zero:
             continue
         out.append({
-            "pcode": c, "name": names.get(c, ""),
+            "pcode": c, "name": names.get(uk, c),
             "physical": round(ck["checked"] + unch, 3), "checked": ck["checked"],
             "unchecked": unch, "so_allocated": ck["reserved"], "advance_reserved": 0.0,
             "free": ck["free"], "opening_pool": 0.0,
@@ -812,11 +849,11 @@ def stock_by_pcode(
     category = norm_category(stock_category)
 
     code = _norm(pcode)
-    # include_zero lists Item Master fabrics with no movements (visibility only; zeros don't change KPIs).
-    vis = grey_db.printed_stock_visibility(
-        code if code and not q else "", include_zero=bool(include_zero) and category != "grey",
+    # SFG uses printed visibility; Grey uses tracker/checked/Item Master only (avoids opening double-count).
+    vis = [] if category == "grey" else grey_db.printed_stock_visibility(
+        code if code and not q else "", include_zero=bool(include_zero),
     )
-    unchecked: Dict[str, float] = {}
+    unchecked: Dict[str, Any] = {}
     grey = _open(_grey_path())
     try:
         for r in _rows(
@@ -879,32 +916,67 @@ def stock_by_pcode(
         grey_codes = _grey_code_set(grey2)
         if category != "sfg":
             have = {r["pcode"].upper() for r in out}
-            out += [r for r in _grey_stock_rows(grey2, needle, include_zero=include_zero) if r["pcode"].upper() not in have]
-            if include_zero:
-                # Item Master GF parents with no grey stock rows yet.
-                try:
-                    from ..db.item_db import list_items
-                    for it in list_items(parent_only=True, limit=20000) or []:
-                        if str(it.get("item_type_code") or "").upper() != "GF":
-                            continue
-                        fc = str(it.get("item_code") or "").strip()
-                        if not fc or fc.upper() in have:
-                            continue
-                        if needle and needle not in fc.lower() and needle not in str(it.get("item_name") or "").lower():
-                            continue
-                        have.add(fc.upper())
+            for r in _grey_stock_rows(grey2, needle, include_zero=False):
+                uk = r["pcode"].upper()
+                if uk in have:
+                    continue
+                have.add(uk)
+                out.append(r)
+            # Item Master GF: show live stock as Opening/Checked free when not already in grey tables.
+            try:
+                from ..db.item_db import list_items
+                for it in list_items(parent_only=True, limit=20000) or []:
+                    if str(it.get("item_type_code") or "").upper() != "GF":
+                        continue
+                    fc = str(it.get("item_code") or "").strip()
+                    if not fc:
+                        continue
+                    uk = fc.upper()
+                    if needle and needle not in fc.lower() and needle not in str(it.get("item_name") or "").lower():
+                        continue
+                    im_stock = round(_f(it.get("stock")), 3)
+                    if uk in have:
+                        continue
+                    have.add(uk)
+                    if im_stock > _EPS:
+                        out.append({
+                            "pcode": fc, "name": it.get("item_name") or fc,
+                            "physical": im_stock, "checked": im_stock, "unchecked": 0.0,
+                            "so_allocated": 0.0, "advance_reserved": 0.0, "free": im_stock,
+                            "opening_pool": im_stock, "location": "Opening",
+                        })
+                    elif include_zero:
                         out.append({
                             "pcode": fc, "name": it.get("item_name") or fc,
                             "physical": 0.0, "checked": 0.0, "unchecked": 0.0,
                             "so_allocated": 0.0, "advance_reserved": 0.0, "free": 0.0,
                             "opening_pool": 0.0, "location": "Zero",
                         })
-                except Exception:
-                    pass
+            except Exception:
+                pass
     finally:
         if grey2 is not None:
             grey2.close()
     out = [r for r in out if _cat_ok(category_of(r["pcode"], grey_codes), category)]
+    # Final coalesce by UPPER(pcode) — prevents duplicate dropdown/report rows.
+    coalesced: Dict[str, Dict[str, Any]] = {}
+    for r in out:
+        uk = str(r.get("pcode") or "").upper().strip()
+        if not uk:
+            continue
+        prev = coalesced.get(uk)
+        if not prev:
+            coalesced[uk] = dict(r)
+            continue
+        for k in ("physical", "checked", "unchecked", "so_allocated", "advance_reserved", "free", "opening_pool"):
+            prev[k] = round(_f(prev.get(k)) + _f(r.get(k)), 3)
+        if (r.get("location") or "") not in ("Zero", "—", "") and (prev.get("location") in ("Zero", "—", "")):
+            prev["location"] = r.get("location")
+        if r.get("unchecked", 0) > _EPS and r.get("checked", 0) > _EPS:
+            prev["location"] = "Checked + Unchecked"
+        elif prev.get("unchecked", 0) > _EPS and prev.get("checked", 0) > _EPS:
+            prev["location"] = "Checked + Unchecked"
+    out = list(coalesced.values())
     for r in out:
         r["category"] = category_of(r["pcode"], grey_codes)
     out.sort(key=lambda r: r["pcode"])

@@ -642,6 +642,33 @@ def planning_reconcile_checked_reservations(dry_run: bool = False):
     return reconcile_printed_checked_vs_reservations(dry_run=bool(dry_run))
 
 
+@router.post("/planning/sync-grey-qc-to-checked")
+def planning_sync_grey_qc(dry_run: bool = False):
+    """Backfill grey checked/free stock from tracker rows already QC-passed."""
+    return gdb.sync_grey_tracker_qc_to_checked_stock(dry_run=bool(dry_run))
+
+
+class GreyOpeningCheckedIn(BaseModel):
+    fabric_code: str
+    qty: Optional[float] = None
+    reason: str = ""
+    user_name: str = ""
+
+
+@router.post("/planning/grey-opening-to-checked")
+def planning_grey_opening_to_checked(body: GreyOpeningCheckedIn):
+    """Treat Item Master grey physical/opening stock as Checked + Free in Warehouse."""
+    try:
+        return gdb.convert_grey_opening_to_checked(
+            body.fabric_code,
+            body.qty,
+            user_name=body.user_name,
+            reason=body.reason,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
 @router.get("/planning/history")
 def planning_history(
     limit: int = 200,

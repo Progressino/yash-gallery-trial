@@ -486,6 +486,13 @@ export default function FabricWarehouse() {
 
       {/* KPI strip */}
       <div>
+        {filters.category === 'grey' && (
+          <div className="mb-3 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900 space-y-1">
+            <p><b>Grey pending check:</b> open <Link to="/grey" className="underline font-semibold">Grey Fabric</Link> → select the tracker row → <b>Record QC</b> (Pass). Passed metres become Checked / Free here.</p>
+            <p><b>Opening already verified:</b> enter/adjust stock in Item Master (or Bulk Opening Import). The system treats that physical qty as Checked + Free for Grey — no new GRN needed.</p>
+            <p>Pending Unchecked = GRN/tracker receipts not yet QC-passed. Closing is ledger math; Physical Now is live Checked + Unchecked.</p>
+          </div>
+        )}
         <div className="flex items-baseline justify-between mb-1.5">
           <h2 className="text-xs font-semibold uppercase tracking-wide text-gray-500">
             {CATEGORY_LABEL[filters.category]} · Period {rangeLabel} · {filters.warehouse === 'all' ? 'All warehouses' : filters.warehouse}

@@ -5,6 +5,7 @@ DB path: /data/items.db (env ITEM_DB_PATH), fallback ./items_dev.db for local de
 import json
 import os
 import sqlite3
+from datetime import datetime
 from typing import Optional
 
 DB_PATH = os.environ.get("ITEM_DB_PATH", "/data/items.db")
@@ -900,15 +901,155 @@ def book_stock_for_code(item_code: str) -> float:
     return round(float(row["total"] if row else 0), 3)
 
 
-def delete_item(item_id: int) -> bool:
+def item_delete_blockers(item_id: int) -> list[str]:
+    """Human-readable reasons an item cannot be hard-deleted (FK / history)."""
     conn = _connect()
-    # Delete variants first (cascades handle BOM/routing via ON DELETE CASCADE)
-    conn.execute("DELETE FROM items WHERE parent_id = ?", (item_id,))
-    cur = conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
-    conn.commit()
-    deleted = cur.rowcount > 0
-    conn.close()
-    return deleted
+    blockers: list[str] = []
+    try:
+        row = conn.execute("SELECT item_code, parent_id FROM items WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            return ["Item not found"]
+        code = str(row["item_code"] or "")
+        n = conn.execute("SELECT COUNT(*) c FROM items WHERE parent_id=?", (item_id,)).fetchone()["c"]
+        if n:
+            blockers.append(f"{n} size variant(s) exist under this parent — delete or move variants first")
+        n = conn.execute(
+            "SELECT COUNT(*) c FROM bom_lines WHERE component_item_id=?", (item_id,)
+        ).fetchone()["c"]
+        if n:
+            blockers.append(f"Used as a BOM component on {n} BOM line(s)")
+        n = conn.execute(
+            "SELECT COUNT(*) c FROM bom_headers WHERE item_id=?", (item_id,)
+        ).fetchone()["c"]
+        if n:
+            blockers.append(f"{n} BOM header(s) belong to this item")
+        n = conn.execute(
+            "SELECT COUNT(*) c FROM item_stock_adjustments WHERE item_id=?", (item_id,)
+        ).fetchone()["c"]
+        if n:
+            blockers.append(f"{n} stock adjustment / opening ledger row(s) — history must be kept")
+        try:
+            n = conn.execute(
+                "SELECT COUNT(*) c FROM item_buyer_packaging WHERE packaging_item_id=? OR item_id=?",
+                (item_id, item_id),
+            ).fetchone()["c"]
+            if n:
+                blockers.append(f"Referenced by {n} packaging line(s)")
+        except sqlite3.Error:
+            pass
+        # Soft hint: grey/printed operational refs (other DBs) — best-effort.
+        try:
+            from . import grey_db as gdb
+            from . import purchase_db as pdb
+            from . import sales_db as sdb
+
+            g = gdb._connect()
+            try:
+                for tbl, col in (
+                    ("grey_tracker", "material_code"),
+                    ("fabric_checked_stock", "fabric_code"),
+                    ("fabric_check_log", "fabric_code"),
+                    ("printed_fabric_checked_stock", "fabric_code"),
+                    ("printed_fabric_reservations", "fabric_code"),
+                ):
+                    try:
+                        cn = g.execute(
+                            f"SELECT COUNT(*) c FROM {tbl} WHERE UPPER(TRIM({col}))=UPPER(TRIM(?))",
+                            (code,),
+                        ).fetchone()["c"]
+                        if cn:
+                            blockers.append(f"Referenced in Grey/Fabric table {tbl} ({cn} row(s))")
+                    except Exception:
+                        pass
+            finally:
+                g.close()
+            p = pdb._connect()
+            try:
+                for tbl, col in (("min_lines", "material_code"), ("jwo_lines", "input_material"), ("po_lines", "material_code")):
+                    try:
+                        cn = p.execute(
+                            f"SELECT COUNT(*) c FROM {tbl} WHERE UPPER(TRIM({col}))=UPPER(TRIM(?))",
+                            (code,),
+                        ).fetchone()["c"]
+                        if cn:
+                            blockers.append(f"Referenced in Purchase {tbl} ({cn} row(s))")
+                    except Exception:
+                        pass
+            finally:
+                p.close()
+        except Exception:
+            pass
+        return blockers
+    finally:
+        conn.close()
+
+
+def delete_item(item_id: int) -> bool:
+    blockers = item_delete_blockers(item_id)
+    # Variants are deleted with the parent — don't treat them as a hard block here.
+    blockers = [b for b in blockers if "size variant" not in b.lower()]
+    if blockers:
+        raise ValueError(
+            "Cannot delete this item — it has existing references:\n- "
+            + "\n- ".join(blockers)
+            + "\nUse Deactivate for duplicates, or merge stock onto the correct code first."
+        )
+    conn = _connect()
+    try:
+        conn.execute("DELETE FROM items WHERE parent_id = ?", (item_id,))
+        cur = conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    except sqlite3.IntegrityError as e:
+        conn.rollback()
+        raise ValueError(
+            "Cannot delete this item — a database reference still exists "
+            f"({e}). Use Deactivate instead so history stays intact."
+        ) from e
+    finally:
+        conn.close()
+
+
+def deactivate_item(item_id: int, *, reason: str = "") -> dict:
+    """Soft-retire a duplicate / unused item without deleting ledger history.
+
+    Renames item_code with a unique ``-INACTIVE-`` suffix so the original code can be
+    reused only after a controlled merge; keeps stock history and BOM links intact.
+    """
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise ValueError("Item not found")
+        code = str(row["item_code"] or "").strip()
+        if "-INACTIVE-" in code.upper():
+            return {"ok": True, "item_id": item_id, "item_code": code, "already": True}
+        suffix = datetime.now().strftime("%Y%m%d%H%M%S")
+        new_code = f"{code}-INACTIVE-{suffix}"
+        # Keep within typical code length; still unique.
+        if len(new_code) > 120:
+            new_code = f"{code[:80]}-INACTIVE-{suffix}"
+        note = (reason or "Deactivated duplicate").strip()
+        alias = str(row["alias"] or "")
+        alias2 = (alias + f" | {note}").strip(" |")
+        conn.execute(
+            "UPDATE items SET item_code=?, alias=?, stock=0 WHERE id=?",
+            (new_code, alias2[:500], item_id),
+        )
+        # Also retire size variants so they don't collide in pickers.
+        variants = conn.execute("SELECT id, item_code FROM items WHERE parent_id=?", (item_id,)).fetchall()
+        for v in variants:
+            vc = str(v["item_code"] or "")
+            if "-INACTIVE-" in vc.upper():
+                continue
+            conn.execute(
+                "UPDATE items SET item_code=? WHERE id=?",
+                (f"{vc}-INACTIVE-{suffix}"[:120], int(v["id"])),
+            )
+        conn.commit()
+        return {"ok": True, "item_id": item_id, "item_code": new_code, "previous_code": code}
+    finally:
+        conn.close()
 
 
 def resolve_routing_step_names(names: list[str]) -> list[int]:

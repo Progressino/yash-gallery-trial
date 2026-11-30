@@ -3388,12 +3388,13 @@ def _bootstrap_ops_pg_from_sqlite() -> None:
 
 
 def _repair_printed_fabric_case_duplicates() -> None:
-    """Startup repair: coalesce case-split P-Codes and sync Free/Reserved to open holds."""
+    """Startup repair: coalesce case-split P-Codes, sync Free/Reserved, backfill grey QC."""
     try:
         from .services.fabric_code_normalize import (
             merge_printed_fabric_case_duplicates,
             reconcile_printed_checked_vs_reservations,
         )
+        from .db import grey_db as gdb
 
         report = merge_printed_fabric_case_duplicates(dry_run=False)
         if report.get("merged"):
@@ -3408,6 +3409,12 @@ def _repair_printed_fabric_case_duplicates() -> None:
                 "Reconciled reserved/free on %s fabric(s): %s",
                 recon["fixed"],
                 [r.get("fabric_code") for r in (recon.get("rows") or [])[:20]],
+            )
+        grey_sync = gdb.sync_grey_tracker_qc_to_checked_stock(dry_run=False)
+        if grey_sync.get("synced"):
+            log.info(
+                "Synced grey tracker QC → checked stock for %s fabric(s)",
+                grey_sync["synced"],
             )
     except Exception:
         log.exception("printed fabric case-duplicate / reservation reconcile failed")

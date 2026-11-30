@@ -203,6 +203,19 @@ def apply_opening_import(
                 unit=r.get("unit") or item.get("uom") or "MTR",
                 created_by=created_by or "",
             )
+            # Grey fabrics: sync Fabric Warehouse checked/free to the new Item Master target.
+            try:
+                if str(item.get("item_type_code") or "").upper() == "GF":
+                    from ..db import grey_db as gdb
+
+                    gdb.convert_grey_opening_to_checked(
+                        r["item_code"],
+                        float(adj.get("stock_after") if adj.get("stock_after") is not None else r["target_qty"]),
+                        user_name=created_by or "",
+                        reason=r.get("reason") or "Opening Stock — bulk import",
+                    )
+            except Exception:
+                _log.exception("grey checked sync after opening import failed for %s", r.get("item_code"))
             applied.append({**r, "adjustment": adj})
         except Exception as e:
             _log.exception("opening import failed for %s", r.get("item_code"))

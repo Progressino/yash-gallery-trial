@@ -614,6 +614,8 @@ def record_qc(gid, received_qty, checked_qty, passed_qty, rejected_qty, rework_q
     )
     st = "QC Done" if outcome in ("Pass", "QC Done", "Partial Pass") else (
          "Rejected" if outcome == "Reject" else "Rework" if outcome == "Rework" else row["status"])
+    if outcome in ("Pass", "QC Done", "Partial Pass") and float(passed_qty or 0) > 0:
+        st = "Closed"
     conn.execute(
         """UPDATE grey_tracker SET received_qty=?, checked_qty=?, passed_qty=?, rejected_qty=?,
         rework_qty=?, qc_status=?, qc_remarks=?, qc_checked_by=?, qc_date=?, status=?, updated_at=? WHERE id=?""",
@@ -622,9 +624,230 @@ def record_qc(gid, received_qty, checked_qty, passed_qty, rejected_qty, rework_q
     )
     _add_ledger_entry(conn, gid, row["material_code"], row["material_name"],
                        f"QC: {outcome}", checked_qty, "MTR", "", "", "", qc_remarks or "")
+    # Promote passed metres into fabric_checked_stock so Fabric Warehouse Free Stock updates.
+    passed = float(passed_qty or 0)
+    rejected = float(rejected_qty or 0)
+    if outcome in ("Pass", "QC Done", "Partial Pass") and (passed > 0 or rejected > 0):
+        code = str(row["material_code"] or "").strip()
+        name = str(row["material_name"] or code).strip()
+        conn.execute(
+            """INSERT INTO fabric_check_log(
+                fabric_code, fabric_name, printer, check_date, checked_by,
+                checked_qty, passed_qty, rejected_qty, rework_qty, remarks)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (
+                code, name, "",
+                qc_date or datetime.now().strftime("%Y-%m-%d"),
+                qc_by or "",
+                float(checked_qty or 0) or (passed + rejected),
+                passed, rejected, float(rework_qty or 0),
+                qc_remarks or f"Tracker QC {outcome}",
+            ),
+        )
+        if passed > 0:
+            _upsert_grey_checked_stock(conn, code, name, passed)
     conn.commit()
     conn.close()
     return True
+
+
+def _upsert_grey_checked_stock(conn, fabric_code: str, fabric_name: str, passed_qty: float) -> None:
+    """Add passed metres to grey checked free stock (case-insensitive upsert)."""
+    code = str(fabric_code or "").strip()
+    qty = round(float(passed_qty or 0), 3)
+    if not code or qty <= 0:
+        return
+    existing = conn.execute(
+        """SELECT id, fabric_code FROM fabric_checked_stock
+           WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?)) ORDER BY id LIMIT 1""",
+        (code,),
+    ).fetchone()
+    if existing:
+        conn.execute(
+            """UPDATE fabric_checked_stock
+               SET checked_qty = COALESCE(checked_qty,0) + ?,
+                   passed_qty = COALESCE(passed_qty,0) + ?,
+                   available_qty = COALESCE(available_qty,0) + ?,
+                   fabric_name = COALESCE(NULLIF(fabric_name,''), ?)
+               WHERE id=?""",
+            (qty, qty, qty, fabric_name or code, int(existing["id"])),
+        )
+    else:
+        conn.execute(
+            """INSERT INTO fabric_checked_stock(
+                fabric_code, fabric_name, checked_qty, passed_qty, available_qty)
+               VALUES (?,?,?,?,?)""",
+            (code, fabric_name or code, qty, qty, qty),
+        )
+
+
+def sync_grey_tracker_qc_to_checked_stock(*, dry_run: bool = False) -> dict:
+    """Backfill fabric_checked_stock / check_log from tracker rows already QC-passed.
+
+    Fixes Fabric Warehouse 'Pending Unchecked' when Record QC updated the tracker
+    but never wrote checked stock (pre-fix behaviour).
+    """
+    conn = _connect()
+    report = {"ok": True, "synced": 0, "rows": [], "dry_run": dry_run}
+    try:
+        trackers = conn.execute(
+            """SELECT id, material_code, material_name, received_qty, passed_qty, checked_qty,
+                      rejected_qty, qc_status, status, qc_date, qc_checked_by, qc_remarks
+               FROM grey_tracker
+               WHERE COALESCE(passed_qty,0) > 0.001
+                 AND (
+                   UPPER(TRIM(COALESCE(qc_status,''))) IN ('PASS','QC DONE','PARTIAL PASS')
+                   OR UPPER(TRIM(COALESCE(status,''))) IN ('CLOSED','QC DONE')
+                 )"""
+        ).fetchall()
+        for t in trackers:
+            code = str(t["material_code"] or "").strip()
+            if not code:
+                continue
+            passed = round(float(t["passed_qty"] or 0), 3)
+            logged = conn.execute(
+                """SELECT COALESCE(SUM(passed_qty),0) q FROM fabric_check_log
+                   WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?))""",
+                (code,),
+            ).fetchone()["q"]
+            logged = float(logged or 0)
+            checked_now = conn.execute(
+                """SELECT COALESCE(SUM(COALESCE(passed_qty,0)),0) q FROM fabric_checked_stock
+                   WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?))""",
+                (code,),
+            ).fetchone()["q"]
+            checked_now = float(checked_now or 0)
+            # Cap by Item Master physical when present so migration opening stays authoritative.
+            im_stock = 0.0
+            try:
+                from ..db.item_db import get_item_by_code_ci
+                im = get_item_by_code_ci(code)
+                if im:
+                    im_stock = float(im.get("stock") or 0)
+            except Exception:
+                im_stock = 0.0
+            ceiling = min(passed, im_stock) if im_stock > 0.001 else passed
+            need = round(max(0.0, ceiling - max(logged, checked_now)), 3)
+            if need <= 0.001:
+                continue
+            detail = {
+                "fabric_code": code, "tracker_id": int(t["id"]), "passed": passed,
+                "already_logged": logged, "im_stock": im_stock, "sync_qty": need,
+            }
+            report["rows"].append(detail)
+            if dry_run:
+                continue
+            conn.execute(
+                """INSERT INTO fabric_check_log(
+                    fabric_code, fabric_name, printer, check_date, checked_by,
+                    checked_qty, passed_qty, rejected_qty, rework_qty, remarks)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    code, t["material_name"] or code, "",
+                    t["qc_date"] or datetime.now().strftime("%Y-%m-%d"),
+                    t["qc_checked_by"] or "",
+                    need, need, 0, 0,
+                    t["qc_remarks"] or "Backfill from tracker QC",
+                ),
+            )
+            _upsert_grey_checked_stock(conn, code, t["material_name"] or code, need)
+            report["synced"] += 1
+        if not dry_run and report["synced"]:
+            conn.commit()
+    except Exception as e:
+        report["ok"] = False
+        report["error"] = str(e)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        conn.close()
+    return report
+
+
+def convert_grey_opening_to_checked(
+    fabric_code: str, qty: float | None = None, *, user_name: str = "", reason: str = "",
+) -> dict:
+    """Set grey checked free stock to match Item Master physical / a target qty.
+
+    Used when opening stock is already physically verified and should appear as Free
+    in Fabric Warehouse without a new GRN/QC cycle. Does not change Item Master stock.
+    Reserved metres are preserved; available = max(0, target − reserved).
+    """
+    from ..db.item_db import opening_stock_for_code, get_item_by_code_ci
+
+    code = str(fabric_code or "").strip()
+    if not code:
+        raise ValueError("Fabric code is required")
+    im = opening_stock_for_code(code)
+    item = get_item_by_code_ci(code)
+    if not im.get("found") and not item:
+        raise ValueError(f"Item Master has no grey fabric {code}")
+    canonical = str(im.get("item_code") or (item or {}).get("item_code") or code).strip()
+    stock = float(im.get("stock") if im.get("found") else (item or {}).get("stock") or 0)
+    target = round(stock if qty is None else float(qty), 3)
+    if target < 0:
+        raise ValueError("Target qty cannot be negative")
+    why = reason or "Opening stock treated as checked (grey)"
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            """SELECT id, fabric_code, COALESCE(reserved_qty,0) reserved_qty,
+                      COALESCE(passed_qty,0) passed_qty, COALESCE(available_qty,0) available_qty
+               FROM fabric_checked_stock
+               WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?)) ORDER BY id""",
+            (canonical,),
+        ).fetchall()
+        reserved = round(sum(float(r["reserved_qty"] or 0) for r in existing), 3)
+        available = round(max(0.0, target - reserved), 3)
+        prev_passed = round(sum(float(r["passed_qty"] or 0) for r in existing), 3)
+        delta = round(target - prev_passed, 3)
+        if existing:
+            sid = int(existing[0]["id"])
+            conn.execute(
+                """UPDATE fabric_checked_stock
+                   SET fabric_code=?, fabric_name=?, checked_qty=?, passed_qty=?,
+                       reserved_qty=?, available_qty=?
+                   WHERE id=?""",
+                (canonical, canonical, target, target, reserved, available, sid),
+            )
+            for r in existing[1:]:
+                conn.execute("DELETE FROM fabric_checked_stock WHERE id=?", (int(r["id"]),))
+        else:
+            conn.execute(
+                """INSERT INTO fabric_checked_stock(
+                    fabric_code, fabric_name, checked_qty, passed_qty, reserved_qty, available_qty)
+                   VALUES (?,?,?,?,?,?)""",
+                (canonical, canonical, target, target, reserved, available),
+            )
+        if abs(delta) > 0.001:
+            conn.execute(
+                """INSERT INTO fabric_check_log(
+                    fabric_code, fabric_name, printer, check_date, checked_by,
+                    checked_qty, passed_qty, rejected_qty, rework_qty, remarks)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    canonical, canonical, "",
+                    datetime.now().strftime("%Y-%m-%d"), user_name or "",
+                    abs(delta), max(delta, 0.0), max(-delta, 0.0), 0, why,
+                ),
+            )
+        conn.commit()
+        return {
+            "ok": True,
+            "fabric_code": canonical,
+            "converted_qty": delta,
+            "checked_total": target,
+            "available_qty": available,
+            "reserved_qty": reserved,
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def return_to_vendor(gid, return_qty, debit_note_no, return_challan, return_date, remarks=""):

@@ -43,6 +43,7 @@ from ..db.item_db import (
     list_merchants, create_merchant, delete_merchant,
     list_buyers, create_buyer, delete_buyer,
     list_items, get_item, create_item, update_item, update_item_stock, delete_item,
+    deactivate_item, item_delete_blockers,
     create_size_variants, set_item_routing,
     list_boms, get_bom_with_lines, create_bom, update_bom, delete_bom,
     certify_bom, uncertify_bom,
@@ -485,9 +486,30 @@ def edit_item(item_id: int, body: ItemUpdate):
 
 @router.delete("/{item_id}")
 def remove_item(item_id: int):
-    if not delete_item(item_id):
-        raise HTTPException(status_code=404, detail="Item not found")
+    try:
+        if not delete_item(item_id):
+            raise HTTPException(status_code=404, detail="Item not found")
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     return {"ok": True}
+
+
+@router.get("/{item_id}/delete-blockers")
+def get_delete_blockers(item_id: int):
+    return {"item_id": item_id, "blockers": item_delete_blockers(item_id)}
+
+
+class DeactivateBody(BaseModel):
+    reason: str = ""
+
+
+@router.post("/{item_id}/deactivate")
+def deactivate_item_route(item_id: int, body: DeactivateBody = DeactivateBody()):
+    """Soft-retire a duplicate item (keeps ledger / BOM history)."""
+    try:
+        return deactivate_item(item_id, reason=body.reason)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.put("/{item_id}/stock")
