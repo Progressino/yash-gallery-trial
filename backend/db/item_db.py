@@ -462,11 +462,14 @@ def is_retired_live_fabric_code(code: str | None) -> bool:
         return False
     conn = _connect()
     try:
+        # Match "{code}-INACTIVE-…" without LIKE wildcards from the fabric code itself.
+        prefix = raw.upper().replace("%", "").replace("_", "")
+        pattern = prefix + INACTIVE_MARKER + "%"
         row = conn.execute(
             """SELECT 1 FROM items
-               WHERE UPPER(item_code) LIKE ? ESCAPE '\\'
+               WHERE UPPER(item_code) LIKE ?
                LIMIT 1""",
-            (f"{raw.upper().replace('%', '\\%').replace('_', '\\_')}{INACTIVE_MARKER}%",),
+            (pattern,),
         ).fetchone()
         return bool(row)
     finally:
