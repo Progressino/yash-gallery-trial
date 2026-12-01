@@ -110,15 +110,26 @@ def test_deactivate_zeros_grey_checked_and_hides_from_pickers():
            VALUES (?,?,5000,5000,0,5000)""",
         ('Cotton Malmal 80X72 48"', 'Cotton Malmal 80X72 48"'),
     )
+    conn.execute(
+        """INSERT INTO grey_tracker(
+            tracker_key, po_number, material_code, material_name, received_qty, checked_qty,
+            passed_qty, status, qc_status)
+           VALUES ('GT-DUP','PO-DUP',?,?,5000,5000,5000,'Closed','Pass')""",
+        ('Cotton Malmal 80X72 48"', 'Cotton Malmal 80X72 48"'),
+    )
     conn.commit()
     conn.close()
     out = item_db.deactivate_item(iid, reason="Duplicate fabric code")
     assert "INACTIVE" in out["item_code"].upper()
     assert out["fabric_stock"]["grey"]["rows"] == 1
+    assert out["fabric_stock"]["grey"]["tracker_rows"] == 1
     # Live stock under old name is gone; inactive code is hidden from catalog.
     assert fw.stock_by_pcode(pcode='Cotton Malmal 80X72 48"', stock_category="grey") == []
     catalog = fw.stock_by_pcode(stock_category="grey", include_zero=True)
     assert not any("INACTIVE" in r["pcode"].upper() for r in catalog)
+    assert not any(
+        r["pcode"].upper() == 'COTTON MALMAL 80X72 48"' and r["physical"] > 0 for r in catalog
+    )
     assert item_db.list_items(search="Cotton Malmal", active_only=True) == []
     inactive = item_db.list_items(search="Cotton Malmal", active_only=False)
     assert len(inactive) == 1

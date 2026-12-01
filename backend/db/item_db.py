@@ -446,6 +446,33 @@ def is_inactive_item_code(code: str | None) -> bool:
     return INACTIVE_MARKER in str(code or "").upper()
 
 
+def is_retired_live_fabric_code(code: str | None) -> bool:
+    """True when a fabric code should not contribute to live Physical/Free.
+
+    Covers the inactive suffix itself, and the pre-rename code when Item Master was
+    deactivated (tracker/check-log may still hold the old name until repaired).
+    """
+    raw = str(code or "").strip()
+    if not raw:
+        return True
+    if is_inactive_item_code(raw):
+        return True
+    item = get_item_by_code_ci(raw)
+    if item and not is_inactive_item_code(item.get("item_code")):
+        return False
+    conn = _connect()
+    try:
+        row = conn.execute(
+            """SELECT 1 FROM items
+               WHERE UPPER(item_code) LIKE ? ESCAPE '\\'
+               LIMIT 1""",
+            (f"{raw.upper().replace('%', '\\%').replace('_', '\\_')}{INACTIVE_MARKER}%",),
+        ).fetchone()
+        return bool(row)
+    finally:
+        conn.close()
+
+
 def list_items(
     type_id: Optional[int] = None,
     search: Optional[str] = None,
@@ -1134,8 +1161,20 @@ def _retire_fabric_live_stock(old_code: str, new_code: str, *, reason: str = "")
                 )
             except Exception:
                 pass
+            # Rename tracker / check-log codes so QC fallback cannot resurrect free metres
+            # under the old (active-looking) fabric name after checked stock was zeroed.
+            tracker_n = conn.execute(
+                """UPDATE grey_tracker SET material_code=?, material_name=?
+                   WHERE UPPER(TRIM(material_code))=UPPER(TRIM(?))""",
+                (new, new, old),
+            ).rowcount
+            log_n = conn.execute(
+                """UPDATE fabric_check_log SET fabric_code=?, fabric_name=?
+                   WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?))""",
+                (new, new, old),
+            ).rowcount
             conn.commit()
-            out["grey"] = {"rows": grey_n}
+            out["grey"] = {"rows": grey_n, "tracker_rows": tracker_n, "check_log_rows": log_n}
             out["printed"] = {"rows": printed_n}
             out["reason"] = reason or "deactivated"
         except Exception as e:

@@ -759,11 +759,14 @@ def _grey_stock_rows(
     names: Dict[str, str] = {}
     checked: Dict[str, Dict[str, float]] = {}
     canon: Dict[str, str] = {}
-    from ..db.item_db import is_inactive_item_code
+    from ..db.item_db import is_retired_live_fabric_code
+
+    def _skip_code(code: str) -> bool:
+        return (not code) or is_retired_live_fabric_code(code)
 
     for r in _rows(grey, "SELECT * FROM fabric_checked_stock"):
         c = _norm(r["fabric_code"])
-        if not c or is_inactive_item_code(c):
+        if _skip_code(c):
             continue
         uk = c.upper()
         canon.setdefault(uk, c)
@@ -781,27 +784,35 @@ def _grey_stock_rows(
                   MAX(material_name) AS n, SUM(COALESCE(received_qty,0)) AS q
            FROM grey_tracker GROUP BY UPPER(TRIM(material_code))""",
     ):
+        c = str(r["c"] or r["uk"] or "").strip()
+        if _skip_code(c):
+            continue
         uk = str(r["uk"] or "").upper()
         if not uk:
             continue
         received[uk] = _f(r["q"])
-        canon.setdefault(uk, str(r["c"] or uk))
-        names.setdefault(uk, r["n"] or canon[uk])
+        canon.setdefault(uk, c)
+        names.setdefault(uk, r["n"] or c)
     logged: Dict[str, float] = {}
     for r in _rows(
         grey,
-        """SELECT UPPER(TRIM(fabric_code)) AS uk,
+        """SELECT UPPER(TRIM(fabric_code)) AS uk, MAX(TRIM(fabric_code)) AS c,
                   SUM(COALESCE(passed_qty,0)+COALESCE(rejected_qty,0)) AS q
            FROM fabric_check_log GROUP BY UPPER(TRIM(fabric_code))""",
     ):
+        c = str(r["c"] or r["uk"] or "").strip()
+        if _skip_code(c):
+            continue
         uk = str(r["uk"] or "").upper()
         if uk:
             logged[uk] = _f(r["q"])
+            canon.setdefault(uk, c)
     # Tracker QC Pass/Closed without check_log still counts as checked for pending calc.
     tracker_passed: Dict[str, float] = {}
     for r in _rows(
         grey,
-        """SELECT UPPER(TRIM(material_code)) AS uk, SUM(COALESCE(passed_qty,0)) AS q
+        """SELECT UPPER(TRIM(material_code)) AS uk, MAX(TRIM(material_code)) AS c,
+                  SUM(COALESCE(passed_qty,0)) AS q
            FROM grey_tracker
            WHERE COALESCE(passed_qty,0) > 0.001
              AND (
@@ -810,12 +821,18 @@ def _grey_stock_rows(
              )
            GROUP BY UPPER(TRIM(material_code))""",
     ):
+        c = str(r["c"] or r["uk"] or "").strip()
+        if _skip_code(c):
+            continue
         uk = str(r["uk"] or "").upper()
         if uk:
             tracker_passed[uk] = _f(r["q"])
+            canon.setdefault(uk, c)
     out: List[Dict[str, Any]] = []
     for uk in sorted(set(checked) | set(received) | set(tracker_passed)):
         c = canon.get(uk) or uk
+        if _skip_code(c):
+            continue
         if needle and needle not in c.lower() and needle not in names.get(uk, "").lower():
             continue
         ck = checked.get(uk, {"checked": 0.0, "reserved": 0.0, "free": 0.0})
@@ -843,9 +860,9 @@ def _grey_stock_rows(
 
 def _code_matches_filter(fc: str, name: str, *, exact_code: str, needle: str) -> bool:
     """Exact P-Code filter for stock tracking; substring only for free-text ``q`` search."""
-    from ..db.item_db import is_inactive_item_code
+    from ..db.item_db import is_retired_live_fabric_code
 
-    if is_inactive_item_code(fc):
+    if is_retired_live_fabric_code(fc):
         return False
     if exact_code:
         return fc.upper().strip() == exact_code.upper().strip()
