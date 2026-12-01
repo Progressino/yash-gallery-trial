@@ -281,6 +281,7 @@ def get_items(
     search:      Optional[str] = None,
     parent_only: bool          = False,
     limit:       Optional[int] = None,
+    include_inactive: bool     = False,
 ):
     needle = (search or "").strip()
     # Cap list/search responses so Item Master stays responsive with thousands of SKUs.
@@ -294,6 +295,7 @@ def get_items(
         parent_only=parent_only,
         limit=effective_limit,
         rank_search=bool(needle),
+        active_only=not include_inactive,
     )
 
 
@@ -344,12 +346,13 @@ def add_item(body: ItemCreate):
 
 @router.get("/search")
 def search_items(q: str = "", limit: int = 200):
-    """Lightweight search for BOM component lookup (best matches first)."""
+    """Lightweight search for BOM / SO / JO pickers (active items only)."""
     return list_items(
         search=q,
         parent_only=False,
         limit=max(1, min(int(limit), 2000)),
         rank_search=True,
+        active_only=True,
     )
 
 

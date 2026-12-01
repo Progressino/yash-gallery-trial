@@ -759,9 +759,11 @@ def _grey_stock_rows(
     names: Dict[str, str] = {}
     checked: Dict[str, Dict[str, float]] = {}
     canon: Dict[str, str] = {}
+    from ..db.item_db import is_inactive_item_code
+
     for r in _rows(grey, "SELECT * FROM fabric_checked_stock"):
         c = _norm(r["fabric_code"])
-        if not c:
+        if not c or is_inactive_item_code(c):
             continue
         uk = c.upper()
         canon.setdefault(uk, c)
@@ -839,6 +841,20 @@ def _grey_stock_rows(
     return out
 
 
+def _code_matches_filter(fc: str, name: str, *, exact_code: str, needle: str) -> bool:
+    """Exact P-Code filter for stock tracking; substring only for free-text ``q`` search."""
+    from ..db.item_db import is_inactive_item_code
+
+    if is_inactive_item_code(fc):
+        return False
+    if exact_code:
+        return fc.upper().strip() == exact_code.upper().strip()
+    if not needle:
+        return True
+    blob = f"{fc} {name}".lower()
+    return needle in blob
+
+
 def stock_by_pcode(
     pcode: str = "", q: str = "", stock_category: str = DEFAULT_STOCK_CATEGORY,
     *,
@@ -849,9 +865,14 @@ def stock_by_pcode(
     category = norm_category(stock_category)
 
     code = _norm(pcode)
+    search_q = _norm(q)
+    # Tracking a selected P-Code must be exact — substring wrongly pulled related names
+    # (e.g. MALMAL matched Cotton Malmal and inflated Physical/Free).
+    exact_code = code if code and not search_q else ""
+    needle = search_q.lower() if search_q else ""
     # SFG uses printed visibility; Grey uses tracker/checked/Item Master only (avoids opening double-count).
     vis = [] if category == "grey" else grey_db.printed_stock_visibility(
-        code if code and not q else "", include_zero=bool(include_zero),
+        exact_code or (code if code and not search_q else ""), include_zero=bool(include_zero),
     )
     unchecked: Dict[str, Any] = {}
     grey = _open(_grey_path())
@@ -873,12 +894,11 @@ def stock_by_pcode(
 
     out: List[Dict[str, Any]] = []
     seen: set = set()
-    needle = (q or code).strip().lower()
     for v in vis:
         fc = str(v["fabric_code"])
         uk = fc.upper()
         seen.add(uk)
-        if needle and needle not in fc.lower() and needle not in str(v.get("fabric_name") or "").lower():
+        if not _code_matches_filter(fc, str(v.get("fabric_name") or ""), exact_code=exact_code, needle=needle):
             continue
         unch_info = unchecked.get(uk) or {}
         unch = float(unch_info.get("qty") or 0) if isinstance(unch_info, dict) else float(unch_info or 0)
@@ -903,7 +923,7 @@ def stock_by_pcode(
             continue
         fc = unch_info.get("code") if isinstance(unch_info, dict) else uk
         unch = float(unch_info.get("qty") or 0) if isinstance(unch_info, dict) else float(unch_info or 0)
-        if needle and needle not in str(fc).lower():
+        if not _code_matches_filter(str(fc), "", exact_code=exact_code, needle=needle):
             continue
         seen.add(uk)
         out.append({
@@ -916,8 +936,14 @@ def stock_by_pcode(
         grey_codes = _grey_code_set(grey2)
         if category != "sfg":
             have = {r["pcode"].upper() for r in out}
-            for r in _grey_stock_rows(grey2, needle, include_zero=False):
+            # Grey rows: exact when tracking; substring only for q. Skip inactive codes.
+            grey_needle = "" if exact_code else needle
+            for r in _grey_stock_rows(grey2, grey_needle, include_zero=False):
                 uk = r["pcode"].upper()
+                if exact_code and uk != exact_code.upper():
+                    continue
+                if not _code_matches_filter(r["pcode"], r.get("name") or "", exact_code=exact_code, needle=needle):
+                    continue
                 if uk in have:
                     continue
                 have.add(uk)
@@ -925,14 +951,14 @@ def stock_by_pcode(
             # Item Master GF: show live stock as Opening/Checked free when not already in grey tables.
             try:
                 from ..db.item_db import list_items
-                for it in list_items(parent_only=True, limit=20000) or []:
+                for it in list_items(parent_only=True, limit=20000, active_only=True) or []:
                     if str(it.get("item_type_code") or "").upper() != "GF":
                         continue
                     fc = str(it.get("item_code") or "").strip()
                     if not fc:
                         continue
                     uk = fc.upper()
-                    if needle and needle not in fc.lower() and needle not in str(it.get("item_name") or "").lower():
+                    if not _code_matches_filter(fc, str(it.get("item_name") or ""), exact_code=exact_code, needle=needle):
                         continue
                     im_stock = round(_f(it.get("stock")), 3)
                     if uk in have:

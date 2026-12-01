@@ -1904,7 +1904,7 @@ def printed_stock_visibility(fabric_code: str = "", *, include_zero: bool = Fals
             opening_codes = list(list_opening_printed_fabric_codes() or [])
             if include_zero:
                 # All active SFG parents for complete warehouse visibility (GF handled separately).
-                for it in list_items(parent_only=True, limit=20000) or []:
+                for it in list_items(parent_only=True, limit=20000, active_only=True) or []:
                     tcode = str(it.get("item_type_code") or "").upper()
                     if tcode == "SFG":
                         opening_codes.append(str(it.get("item_code") or ""))

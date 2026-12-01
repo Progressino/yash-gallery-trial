@@ -438,6 +438,14 @@ def delete_packaging_line(line_id: int) -> bool:
 
 # ── Items ─────────────────────────────────────────────────────────────────────
 
+INACTIVE_MARKER = "-INACTIVE-"
+
+
+def is_inactive_item_code(code: str | None) -> bool:
+    """Deactivate renames item_code with ``-INACTIVE-{timestamp}`` (no is_active column)."""
+    return INACTIVE_MARKER in str(code or "").upper()
+
+
 def list_items(
     type_id: Optional[int] = None,
     search: Optional[str] = None,
@@ -445,11 +453,13 @@ def list_items(
     *,
     limit: Optional[int] = None,
     rank_search: bool = False,
+    active_only: bool = True,
 ) -> list[dict]:
     """Item Master rows.
 
     ``rank_search`` orders exact code, then code prefix, then other matches —
     used by pickers together with ``limit`` so typing "YK" does not ship 6k rows.
+    ``active_only`` (default True) hides deactivated ``*-INACTIVE-*`` codes from pickers.
     """
     conn = _connect()
     # JOIN aggregated variant counts once — correlated COUNT per row was too slow on 7k+ items.
@@ -469,6 +479,9 @@ def list_items(
         WHERE 1=1
     """
     params: list = []
+    if active_only:
+        q += " AND UPPER(i.item_code) NOT LIKE ?"
+        params.append(f"%{INACTIVE_MARKER}%")
     if type_id is not None:
         q += " AND i.item_type_id = ?"
         params.append(type_id)
@@ -1015,21 +1028,23 @@ def deactivate_item(item_id: int, *, reason: str = "") -> dict:
 
     Renames item_code with a unique ``-INACTIVE-`` suffix so the original code can be
     reused only after a controlled merge; keeps stock history and BOM links intact.
+    Also retires live Fabric Warehouse checked/opening rows for the old code (qty → 0)
+    so deactivated duplicates cannot inflate Physical / Free.
     """
+    note = (reason or "Deactivated duplicate").strip()
     conn = _connect()
     try:
         row = conn.execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
         if not row:
             raise ValueError("Item not found")
         code = str(row["item_code"] or "").strip()
-        if "-INACTIVE-" in code.upper():
+        if is_inactive_item_code(code):
             return {"ok": True, "item_id": item_id, "item_code": code, "already": True}
         suffix = datetime.now().strftime("%Y%m%d%H%M%S")
         new_code = f"{code}-INACTIVE-{suffix}"
         # Keep within typical code length; still unique.
         if len(new_code) > 120:
             new_code = f"{code[:80]}-INACTIVE-{suffix}"
-        note = (reason or "Deactivated duplicate").strip()
         alias = str(row["alias"] or "")
         alias2 = (alias + f" | {note}").strip(" |")
         conn.execute(
@@ -1040,16 +1055,102 @@ def deactivate_item(item_id: int, *, reason: str = "") -> dict:
         variants = conn.execute("SELECT id, item_code FROM items WHERE parent_id=?", (item_id,)).fetchall()
         for v in variants:
             vc = str(v["item_code"] or "")
-            if "-INACTIVE-" in vc.upper():
+            if is_inactive_item_code(vc):
                 continue
             conn.execute(
                 "UPDATE items SET item_code=? WHERE id=?",
                 (f"{vc}-INACTIVE-{suffix}"[:120], int(v["id"])),
             )
         conn.commit()
-        return {"ok": True, "item_id": item_id, "item_code": new_code, "previous_code": code}
     finally:
         conn.close()
+
+    fabric_retired = _retire_fabric_live_stock(code, new_code, reason=note)
+    return {
+        "ok": True,
+        "item_id": item_id,
+        "item_code": new_code,
+        "previous_code": code,
+        "fabric_stock": fabric_retired,
+    }
+
+
+def _retire_fabric_live_stock(old_code: str, new_code: str, *, reason: str = "") -> dict:
+    """Rename + zero live grey/printed checked stock for a deactivated Item Master code.
+
+    Historical ledger / GRN / MIN rows keep the old fabric_code text. Live Physical/Free
+    must not keep metres on a retired duplicate.
+    """
+    old = str(old_code or "").strip()
+    new = str(new_code or "").strip()
+    if not old or not new or old.upper() == new.upper():
+        return {"ok": True, "skipped": True}
+    out: dict = {"ok": True, "old_code": old, "new_code": new, "grey": None, "printed": None}
+    try:
+        from . import grey_db as gdb
+
+        conn = gdb._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            grey_n = 0
+            for r in conn.execute(
+                """SELECT id, COALESCE(reserved_qty,0) AS reserved_qty
+                   FROM fabric_checked_stock
+                   WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?))""",
+                (old,),
+            ).fetchall():
+                reserved = float(r["reserved_qty"] or 0)
+                # Keep reserved visible under inactive code but free/available → 0.
+                conn.execute(
+                    """UPDATE fabric_checked_stock
+                       SET fabric_code=?, fabric_name=?,
+                           checked_qty=?, passed_qty=?, available_qty=0, reserved_qty=?
+                       WHERE id=?""",
+                    (new, new, reserved, reserved, reserved, int(r["id"])),
+                )
+                grey_n += 1
+            printed_n = 0
+            for r in conn.execute(
+                """SELECT id, COALESCE(reserved_qty,0) AS reserved_qty
+                   FROM printed_fabric_checked_stock
+                   WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?))""",
+                (old,),
+            ).fetchall():
+                reserved = float(r["reserved_qty"] or 0)
+                conn.execute(
+                    """UPDATE printed_fabric_checked_stock
+                       SET fabric_code=?, fabric_name=?,
+                           checked_qty=?, passed_qty=?, available_qty=0, reserved_qty=?
+                       WHERE id=?""",
+                    (new, new, reserved, reserved, reserved, int(r["id"])),
+                )
+                printed_n += 1
+            # Unchecked live rows: move code so they don't match active search as stock.
+            try:
+                conn.execute(
+                    """UPDATE printed_fabric_stock SET fabric_code=?
+                       WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?)) AND status='Unchecked'""",
+                    (new, old),
+                )
+            except Exception:
+                pass
+            conn.commit()
+            out["grey"] = {"rows": grey_n}
+            out["printed"] = {"rows": printed_n}
+            out["reason"] = reason or "deactivated"
+        except Exception as e:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            out["ok"] = False
+            out["error"] = str(e)
+        finally:
+            conn.close()
+    except Exception as e:
+        out["ok"] = False
+        out["error"] = str(e)
+    return out
 
 
 def resolve_routing_step_names(names: list[str]) -> list[int]:

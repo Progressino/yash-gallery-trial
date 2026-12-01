@@ -167,6 +167,8 @@ export default function ItemMaster() {
       if (typeFilter)       p.set('type_id', typeFilter)
       if (debouncedSearchQ) p.set('search', debouncedSearchQ)
       if (parentOnly)       p.set('parent_only', 'true')
+      // Item Master grid includes deactivated codes for audit; pickers use /items/search (active only).
+      p.set('include_inactive', 'true')
       const { data } = await api.get(`/items?${p}`)
       return data
     },
