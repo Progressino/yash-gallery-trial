@@ -439,6 +439,28 @@ async def opening_stock_import_apply(
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
+@router.post("/stock/sfg-warehouse-reconcile")
+async def sfg_warehouse_reconcile(request: Request, body: dict = None):
+    """Retroactively sync printed_fabric_checked_stock from Item Master for SFG items.
+
+    Pass {"item_codes": ["P1017Blue", "P224Multi"]} to reconcile specific codes,
+    or an empty body / {} to reconcile ALL SFG items.
+    """
+    role = str((getattr(request.state, "auth", None) or {}).get("role", "") or "")
+    if not may_access_erp_admin(role):
+        raise HTTPException(status_code=403, detail="Admin access required.")
+    created_by = str((getattr(request.state, "auth", None) or {}).get("sub", "") or "")
+    item_codes = None
+    if body and isinstance(body.get("item_codes"), list):
+        item_codes = [str(c).strip() for c in body["item_codes"] if c]
+    from ..services.fabric_opening_import import reconcile_sfg_warehouse_from_item_master
+
+    try:
+        return reconcile_sfg_warehouse_from_item_master(item_codes, created_by=created_by)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)) from e
+
+
 @router.post("/{item_id}/image")
 async def upload_item_image(item_id: int, file: UploadFile = File(...)):
     item = get_item(item_id)

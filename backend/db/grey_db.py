@@ -850,6 +850,69 @@ def convert_grey_opening_to_checked(
         conn.close()
 
 
+def set_printed_opening_to_checked(
+    fabric_code: str, qty: float, *, user_name: str = "", reason: str = "",
+) -> dict:
+    """Set SFG/printed fabric checked free stock to a target qty (opening stock migration).
+
+    Analogous to convert_grey_opening_to_checked but for printed_fabric_checked_stock.
+    Does NOT touch Item Master stock. Reserved metres are preserved;
+    available_qty = max(0, target - reserved_qty).
+    """
+    code = str(fabric_code or "").strip()
+    if not code:
+        raise ValueError("Fabric code is required")
+    target = round(float(qty), 3)
+    if target < 0:
+        raise ValueError("Target qty cannot be negative")
+    why = reason or "Opening stock treated as checked (printed fabric)"
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        existing = conn.execute(
+            """SELECT id, fabric_code, COALESCE(reserved_qty,0) reserved_qty,
+                      COALESCE(passed_qty,0) passed_qty, COALESCE(available_qty,0) available_qty
+               FROM printed_fabric_checked_stock
+               WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?)) ORDER BY id""",
+            (code,),
+        ).fetchall()
+        # Use canonical code from existing row if present (avoid case-variant twins).
+        if existing:
+            code = str(existing[0]["fabric_code"] or code).strip() or code
+        reserved = round(sum(float(r["reserved_qty"] or 0) for r in existing), 3)
+        available = round(max(0.0, target - reserved), 3)
+        if existing:
+            sid = int(existing[0]["id"])
+            conn.execute(
+                """UPDATE printed_fabric_checked_stock
+                   SET checked_qty=?, passed_qty=?, available_qty=?
+                   WHERE id=?""",
+                (target, target, available, sid),
+            )
+            for r in existing[1:]:
+                conn.execute("DELETE FROM printed_fabric_checked_stock WHERE id=?", (int(r["id"]),))
+        else:
+            conn.execute(
+                """INSERT INTO printed_fabric_checked_stock(
+                    fabric_code, fabric_name, checked_qty, passed_qty, reserved_qty, available_qty)
+                   VALUES (?,?,?,?,?,?)""",
+                (code, code, target, target, 0.0, available),
+            )
+        conn.commit()
+        return {
+            "ok": True,
+            "fabric_code": code,
+            "checked_total": target,
+            "available_qty": available,
+            "reserved_qty": reserved,
+        }
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
 def return_to_vendor(gid, return_qty, debit_note_no, return_challan, return_date, remarks=""):
     conn = _connect()
     row = conn.execute("SELECT * FROM grey_tracker WHERE id=?", (gid,)).fetchone()

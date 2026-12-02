@@ -158,6 +158,72 @@ def preview_opening_import(file_bytes: bytes) -> dict[str, Any]:
     }
 
 
+def reconcile_sfg_warehouse_from_item_master(
+    item_codes: list[str] | None = None,
+    *,
+    created_by: str = "",
+) -> dict:
+    """Retroactively sync printed_fabric_checked_stock from Item Master stock for SFG items.
+
+    When item_codes is None, reconciles ALL SFG items whose Item Master stock differs
+    from their current checked_qty. Pass a list to reconcile specific P-Codes.
+    Returns counts of updated, skipped, and errored items.
+    """
+    from ..db.item_db import get_item_by_code_ci
+    from ..db import grey_db as gdb
+
+    conn = gdb._connect()
+    try:
+        if item_codes:
+            placeholders = ",".join("?" for _ in item_codes)
+            upper_codes = [c.upper() for c in item_codes]
+            rows = conn.execute(
+                f"""SELECT i.id, i.item_code, i.stock, t.code AS item_type_code
+                    FROM items i
+                    LEFT JOIN item_types t ON t.id = i.item_type_id
+                    WHERE UPPER(i.item_code) IN ({placeholders})
+                      AND UPPER(COALESCE(t.code,'')) = 'SFG'""",
+                upper_codes,
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT i.id, i.item_code, i.stock, t.code AS item_type_code
+                   FROM items i
+                   LEFT JOIN item_types t ON t.id = i.item_type_id
+                   WHERE UPPER(COALESCE(t.code,'')) = 'SFG'"""
+            ).fetchall()
+    finally:
+        conn.close()
+
+    updated, skipped, errors = [], [], []
+    for row in rows:
+        code = str(row["item_code"] or "").strip()
+        target = round(float(row["stock"] or 0), 3)
+        try:
+            result = gdb.set_printed_opening_to_checked(
+                code, target,
+                user_name=created_by or "",
+                reason="Opening Stock — reconcile SFG warehouse from Item Master",
+            )
+            if result.get("ok"):
+                updated.append({"item_code": code, "checked_total": result["checked_total"], "available_qty": result["available_qty"]})
+            else:
+                skipped.append({"item_code": code, "reason": "set returned not-ok"})
+        except Exception as e:
+            _log.exception("reconcile sfg warehouse failed for %s", code)
+            errors.append({"item_code": code, "error": str(e)})
+
+    return {
+        "ok": len(errors) == 0,
+        "updated": updated,
+        "skipped": skipped,
+        "errors": errors,
+        "updated_count": len(updated),
+        "skipped_count": len(skipped),
+        "error_count": len(errors),
+    }
+
+
 def apply_opening_import(
     file_bytes: bytes,
     *,
@@ -203,19 +269,33 @@ def apply_opening_import(
                 unit=r.get("unit") or item.get("uom") or "MTR",
                 created_by=created_by or "",
             )
-            # Grey fabrics: sync Fabric Warehouse checked/free to the new Item Master target.
+            # Sync Fabric Warehouse checked/free stock to the new Item Master target.
+            stock_after = float(adj.get("stock_after") if adj.get("stock_after") is not None else r["target_qty"])
+            type_code = str(item.get("item_type_code") or "").upper()
             try:
-                if str(item.get("item_type_code") or "").upper() == "GF":
+                if type_code == "GF":
                     from ..db import grey_db as gdb
 
                     gdb.convert_grey_opening_to_checked(
                         r["item_code"],
-                        float(adj.get("stock_after") if adj.get("stock_after") is not None else r["target_qty"]),
+                        stock_after,
                         user_name=created_by or "",
                         reason=r.get("reason") or "Opening Stock — bulk import",
                     )
             except Exception:
                 _log.exception("grey checked sync after opening import failed for %s", r.get("item_code"))
+            try:
+                if type_code == "SFG":
+                    from ..db import grey_db as gdb
+
+                    gdb.set_printed_opening_to_checked(
+                        r["item_code"],
+                        stock_after,
+                        user_name=created_by or "",
+                        reason=r.get("reason") or "Opening Stock — bulk import",
+                    )
+            except Exception:
+                _log.exception("printed checked sync after opening import failed for %s", r.get("item_code"))
             applied.append({**r, "adjustment": adj})
         except Exception as e:
             _log.exception("opening import failed for %s", r.get("item_code"))
