@@ -169,31 +169,39 @@ def reconcile_sfg_warehouse_from_item_master(
     from their current checked_qty. Pass a list to reconcile specific P-Codes.
     Returns counts of updated, skipped, and errored items.
     """
-    from ..db.item_db import get_item_by_code_ci
     from ..db import grey_db as gdb
+    from ..db.item_db import _connect as _item_connect
 
-    conn = gdb._connect()
+    item_conn = _item_connect()
     try:
         if item_codes:
             placeholders = ",".join("?" for _ in item_codes)
             upper_codes = [c.upper() for c in item_codes]
-            rows = conn.execute(
-                f"""SELECT i.id, i.item_code, i.stock, t.code AS item_type_code
+            # First try with SFG type filter; fall back to no type filter for the
+            # specific codes (user explicitly named them, so honour the request).
+            rows = item_conn.execute(
+                f"""SELECT i.item_code, COALESCE(i.stock,0) stock
                     FROM items i
                     LEFT JOIN item_types t ON t.id = i.item_type_id
                     WHERE UPPER(i.item_code) IN ({placeholders})
                       AND UPPER(COALESCE(t.code,'')) = 'SFG'""",
                 upper_codes,
             ).fetchall()
+            if not rows:
+                rows = item_conn.execute(
+                    f"""SELECT item_code, COALESCE(stock,0) stock
+                        FROM items WHERE UPPER(item_code) IN ({placeholders})""",
+                    upper_codes,
+                ).fetchall()
         else:
-            rows = conn.execute(
-                """SELECT i.id, i.item_code, i.stock, t.code AS item_type_code
+            rows = item_conn.execute(
+                """SELECT i.item_code, COALESCE(i.stock,0) stock
                    FROM items i
                    LEFT JOIN item_types t ON t.id = i.item_type_id
                    WHERE UPPER(COALESCE(t.code,'')) = 'SFG'"""
             ).fetchall()
     finally:
-        conn.close()
+        item_conn.close()
 
     updated, skipped, errors = [], [], []
     for row in rows:

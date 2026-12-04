@@ -13,8 +13,8 @@ import sys
 import sqlite3
 from datetime import datetime
 
-GREY_DB   = os.environ.get("GREY_DB_PATH",   os.path.join(os.path.dirname(__file__), "..", "backend", "grey.db"))
-ITEMS_DB  = os.environ.get("ITEM_DB_PATH",   os.path.join(os.path.dirname(__file__), "..", "backend", "items_dev.db"))
+GREY_DB   = os.environ.get("GREY_DB_PATH",   "/data/grey.db")
+ITEMS_DB  = os.environ.get("ITEM_DB_PATH",   "/data/items.db")
 
 def _grey(sql, *args):
     conn = sqlite3.connect(GREY_DB, timeout=10)
