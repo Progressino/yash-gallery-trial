@@ -443,13 +443,39 @@ async def opening_stock_import_apply(
 async def sfg_warehouse_reconcile(request: Request, body: dict = None):
     """Retroactively sync printed_fabric_checked_stock from Item Master for SFG items.
 
-    Pass {"item_codes": ["P1017Blue", "P224Multi"]} to reconcile specific codes,
-    or an empty body / {} to reconcile ALL SFG items.
+    Pass {"item_codes": ["P1017Blue", "P224Multi"]} to reconcile specific codes via
+    Item Master lookup, or an empty body / {} to reconcile ALL SFG items.
+
+    For a direct override (when warehouse fabric_code differs from Item Master item_code),
+    pass {"direct": [{"fabric_code": "P1017Blue Floral Polyester", "target_qty": 0}]}.
     """
     role = str((getattr(request.state, "auth", None) or {}).get("role", "") or "")
     if not may_access_erp_admin(role):
         raise HTTPException(status_code=403, detail="Admin access required.")
     created_by = str((getattr(request.state, "auth", None) or {}).get("sub", "") or "")
+
+    # Direct mode: explicit fabric_code + target_qty pairs, no IM lookup.
+    if body and isinstance(body.get("direct"), list):
+        from ..db import grey_db as gdb
+        updated, errors = [], []
+        for entry in body["direct"]:
+            fabric_code = str(entry.get("fabric_code") or "").strip()
+            target_qty = entry.get("target_qty")
+            if not fabric_code or target_qty is None:
+                errors.append({"fabric_code": fabric_code, "error": "fabric_code and target_qty required"})
+                continue
+            try:
+                result = gdb.set_printed_opening_to_checked(
+                    fabric_code, float(target_qty),
+                    user_name=created_by or "",
+                    reason="Opening Stock — direct SFG warehouse reconcile",
+                )
+                updated.append(result)
+            except Exception as e:
+                errors.append({"fabric_code": fabric_code, "error": str(e)})
+        return {"ok": len(errors) == 0, "updated": updated, "errors": errors,
+                "updated_count": len(updated), "error_count": len(errors)}
+
     item_codes = None
     if body and isinstance(body.get("item_codes"), list):
         item_codes = [str(c).strip() for c in body["item_codes"] if c]
