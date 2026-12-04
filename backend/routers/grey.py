@@ -642,6 +642,17 @@ def planning_reconcile_checked_reservations(dry_run: bool = False):
     return reconcile_printed_checked_vs_reservations(dry_run=bool(dry_run))
 
 
+@router.post("/planning/align-sfg-to-item-master")
+def planning_align_sfg_to_item_master(dry_run: bool = False):
+    """Set Fabric Warehouse checked stock to Item Master for bulk-uploaded SFG codes.
+
+    Does not post new IN/OUT adjustments and does not delete open reservations.
+    """
+    from ..services.fabric_code_normalize import align_bulk_sfg_checked_to_item_master
+
+    return align_bulk_sfg_checked_to_item_master(dry_run=bool(dry_run))
+
+
 @router.post("/planning/sync-grey-qc-to-checked")
 def planning_sync_grey_qc(dry_run: bool = False):
     """Backfill grey checked/free stock from tracker rows already QC-passed."""

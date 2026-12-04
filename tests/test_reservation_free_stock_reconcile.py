@@ -73,6 +73,55 @@ def test_ledger_shows_original_allocation_after_full_release():
     assert rel and rel[0]["so_alloc_delta"] == -280
 
 
+def test_align_bulk_sfg_matches_item_master_and_keeps_reservations(tmp_path, monkeypatch):
+    from backend.db import item_db
+    from backend.services.fabric_code_normalize import align_bulk_sfg_checked_to_item_master
+
+    items = str(tmp_path / "items.db")
+    monkeypatch.setenv("ITEM_DB_PATH", items)
+    monkeypatch.setattr(item_db, "DB_PATH", items)
+    item_db.init_db()
+    sfg = item_db._connect().execute("SELECT id FROM item_types WHERE code='SFG'").fetchone()[0]
+    iid = item_db.create_item("P224Test", "P224Test", sfg, uom="MTR")
+    item_db.adjust_item_stock(
+        iid, 827.6, "IN", entry_date="2026-12-01",
+        reason="Opening Stock — physical count", reference_no="BULK-OPEN-2026-12-01",
+    )
+    conn = grey_db._connect()
+    conn.execute(
+        """INSERT INTO printed_fabric_checked_stock(
+            fabric_code, fabric_name, checked_qty, passed_qty, reserved_qty, available_qty)
+           VALUES ('P224Test','P224Test',1313.25,1313.25,40,1273.25)"""
+    )
+    conn.execute(
+        """INSERT INTO printed_fabric_reservations(
+            fabric_code, fabric_name, so_number, sku, qty, unit, status, remarks,
+            reservation_kind, stage)
+           VALUES ('P224Test','P224Test','SO-1','SKU',40,'MTR','Active','hold','so','RESERVED')"""
+    )
+    conn.commit()
+    conn.close()
+    out = align_bulk_sfg_checked_to_item_master(dry_run=False)
+    assert out["aligned"] == 1
+    row = grey_db._connect().execute(
+        "SELECT checked_qty, reserved_qty, available_qty FROM printed_fabric_checked_stock"
+    ).fetchone()
+    assert float(row["checked_qty"]) == 827.6
+    assert float(row["reserved_qty"]) == 40
+    assert float(row["available_qty"]) == pytest.approx(787.6)
+    still = grey_db._connect().execute(
+        "SELECT qty, status FROM printed_fabric_reservations"
+    ).fetchone()
+    assert float(still["qty"]) == 40 and still["status"] == "Active"
+    # Second run does not add stock or adjustments.
+    before = item_db._connect().execute("SELECT COUNT(*) FROM item_stock_adjustments").fetchone()[0]
+    again = align_bulk_sfg_checked_to_item_master(dry_run=False)
+    after = item_db._connect().execute("SELECT COUNT(*) FROM item_stock_adjustments").fetchone()[0]
+    assert again["aligned"] == 0
+    assert again["unchanged"] == 1
+    assert after == before
+
+
 def test_reconcile_fixes_desynced_reserved():
     conn = grey_db._connect()
     conn.execute(

@@ -267,3 +267,135 @@ def reconcile_printed_checked_vs_reservations(*, dry_run: bool = False) -> dict[
     finally:
         conn.close()
     return report
+
+
+def align_bulk_sfg_checked_to_item_master(*, dry_run: bool = False) -> dict[str, Any]:
+    """Set printed checked physical to Item Master stock for bulk-opening SFG codes.
+
+    Item Master is already the physical count from the bulk upload. This only rewrites
+    ``printed_fabric_checked_stock`` so Fabric Warehouse Physical/Free matches it.
+    Open SO / Advance reservation rows are left in place. No new Item Master IN/OUT
+    and no extra opening-conversion rows (those would double-count).
+    """
+    from ..db import grey_db as gdb
+    from ..db.item_db import _connect as item_connect
+
+    report: dict[str, Any] = {
+        "ok": True,
+        "dry_run": dry_run,
+        "aligned": 0,
+        "unchanged": 0,
+        "reservation_exceeds_stock": [],
+        "rows": [],
+    }
+    ic = item_connect()
+    try:
+        items = ic.execute(
+            """
+            SELECT i.item_code, COALESCE(i.stock,0) AS stock
+            FROM items i
+            JOIN item_types t ON t.id = i.item_type_id
+            WHERE UPPER(t.code) = 'SFG'
+              AND i.id IN (
+                SELECT DISTINCT item_id FROM item_stock_adjustments
+                WHERE reference_no LIKE 'BULK-OPEN%'
+              )
+            """
+        ).fetchall()
+    finally:
+        ic.close()
+
+    conn = gdb._connect()
+    try:
+        for it in items:
+            code = str(it["item_code"] or "").strip()
+            if not code:
+                continue
+            target = round(float(it["stock"] or 0), 3)
+            uk = _norm_key(code)
+            held_row = conn.execute(
+                """SELECT COALESCE(SUM(qty),0) q FROM printed_fabric_reservations
+                   WHERE UPPER(TRIM(fabric_code))=? AND status IN ('Active','JO Created')""",
+                (uk,),
+            ).fetchone()
+            held = round(float(held_row["q"] or 0), 3)
+            reserved_col = round(min(held, max(target, 0.0)), 3)
+            available = round(max(0.0, target - reserved_col), 3)
+            rows = conn.execute(
+                """SELECT id, fabric_code,
+                          COALESCE(checked_qty,0) checked_qty,
+                          COALESCE(passed_qty,0) passed_qty,
+                          COALESCE(reserved_qty,0) reserved_qty,
+                          COALESCE(available_qty,0) available_qty
+                   FROM printed_fabric_checked_stock
+                   WHERE UPPER(TRIM(fabric_code))=?
+                   ORDER BY id""",
+                (uk,),
+            ).fetchall()
+            cur_phys = 0.0
+            cur_res = 0.0
+            cur_avail = 0.0
+            for r in rows:
+                phys = float(r["passed_qty"] or r["checked_qty"] or 0)
+                if phys <= 0:
+                    phys = float(r["available_qty"] or 0) + float(r["reserved_qty"] or 0)
+                cur_phys += phys
+                cur_res += float(r["reserved_qty"] or 0)
+                cur_avail += float(r["available_qty"] or 0)
+            cur_phys = round(cur_phys, 3)
+            same = (
+                rows
+                and abs(cur_phys - target) < 0.001
+                and abs(round(cur_res, 3) - reserved_col) < 0.001
+                and abs(round(cur_avail, 3) - available) < 0.001
+                and len(rows) == 1
+            )
+            if held - target > 0.001:
+                report["reservation_exceeds_stock"].append(
+                    {"fabric_code": code, "item_stock": target, "open_reserved": held}
+                )
+            if same:
+                report["unchanged"] += 1
+                continue
+            report["rows"].append({
+                "fabric_code": code,
+                "item_stock": target,
+                "was_physical": cur_phys,
+                "reserved_open": held,
+                "reserved_on_stock": reserved_col,
+                "available": available,
+            })
+            if dry_run:
+                continue
+            if rows:
+                keep = rows[0]
+                conn.execute(
+                    """UPDATE printed_fabric_checked_stock
+                       SET fabric_code=?, fabric_name=?,
+                           checked_qty=?, passed_qty=?, reserved_qty=?, available_qty=?
+                       WHERE id=?""",
+                    (code, code, target, target, reserved_col, available, int(keep["id"])),
+                )
+                for extra in rows[1:]:
+                    conn.execute("DELETE FROM printed_fabric_checked_stock WHERE id=?", (int(extra["id"]),))
+            elif target > 0.001 or held > 0.001:
+                conn.execute(
+                    """INSERT INTO printed_fabric_checked_stock(
+                        fabric_code, fabric_name, checked_qty, passed_qty, reserved_qty, available_qty)
+                       VALUES (?,?,?,?,?,?)""",
+                    (code, code, target, target, reserved_col, available),
+                )
+            report["aligned"] += 1
+        if not dry_run:
+            conn.commit()
+    except Exception as e:
+        _log.exception("align_bulk_sfg_checked_to_item_master failed")
+        report["ok"] = False
+        report["error"] = str(e)
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+    finally:
+        conn.close()
+    return report
