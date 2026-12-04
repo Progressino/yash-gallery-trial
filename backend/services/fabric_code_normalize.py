@@ -356,36 +356,60 @@ def align_bulk_sfg_checked_to_item_master(*, dry_run: bool = False) -> dict[str,
                 )
             if same:
                 report["unchanged"] += 1
-                continue
-            report["rows"].append({
-                "fabric_code": code,
-                "item_stock": target,
-                "was_physical": cur_phys,
-                "reserved_open": held,
-                "reserved_on_stock": reserved_col,
-                "available": available,
-            })
-            if dry_run:
-                continue
-            if rows:
-                keep = rows[0]
-                conn.execute(
-                    """UPDATE printed_fabric_checked_stock
-                       SET fabric_code=?, fabric_name=?,
-                           checked_qty=?, passed_qty=?, reserved_qty=?, available_qty=?
-                       WHERE id=?""",
-                    (code, code, target, target, reserved_col, available, int(keep["id"])),
-                )
-                for extra in rows[1:]:
-                    conn.execute("DELETE FROM printed_fabric_checked_stock WHERE id=?", (int(extra["id"]),))
-            elif target > 0.001 or held > 0.001:
-                conn.execute(
-                    """INSERT INTO printed_fabric_checked_stock(
-                        fabric_code, fabric_name, checked_qty, passed_qty, reserved_qty, available_qty)
-                       VALUES (?,?,?,?,?,?)""",
-                    (code, code, target, target, reserved_col, available),
-                )
-            report["aligned"] += 1
+            else:
+                report["rows"].append({
+                    "fabric_code": code,
+                    "item_stock": target,
+                    "was_physical": cur_phys,
+                    "reserved_open": held,
+                    "reserved_on_stock": reserved_col,
+                    "available": available,
+                })
+                if not dry_run:
+                    if rows:
+                        keep = rows[0]
+                        conn.execute(
+                            """UPDATE printed_fabric_checked_stock
+                               SET fabric_code=?, fabric_name=?,
+                                   checked_qty=?, passed_qty=?, reserved_qty=?, available_qty=?
+                               WHERE id=?""",
+                            (code, code, target, target, reserved_col, available, int(keep["id"])),
+                        )
+                        for extra in rows[1:]:
+                            conn.execute(
+                                "DELETE FROM printed_fabric_checked_stock WHERE id=?",
+                                (int(extra["id"]),),
+                            )
+                    elif target > 0.001 or held > 0.001:
+                        conn.execute(
+                            """INSERT INTO printed_fabric_checked_stock(
+                                fabric_code, fabric_name, checked_qty, passed_qty, reserved_qty, available_qty)
+                               VALUES (?,?,?,?,?,?)""",
+                            (code, code, target, target, reserved_col, available),
+                        )
+                    report["aligned"] += 1
+            # Old Unchecked receipts dated before the bulk physical count are already
+            # inside that count. Leave the row (qty + GRN ref) but stop adding it on
+            # top of Item Master in live Physical.
+            stale = conn.execute(
+                """SELECT id, qty, receive_date, grn_ref FROM printed_fabric_stock
+                   WHERE UPPER(TRIM(fabric_code))=? AND status='Unchecked'
+                     AND COALESCE(receive_date,'') < '2026-12-01'""",
+                (uk,),
+            ).fetchall()
+            for s in stale:
+                report.setdefault("unchecked_closed", []).append({
+                    "fabric_code": code,
+                    "id": int(s["id"]),
+                    "qty": float(s["qty"] or 0),
+                    "grn_ref": s["grn_ref"],
+                    "receive_date": s["receive_date"],
+                })
+                if not dry_run:
+                    conn.execute(
+                        "UPDATE printed_fabric_stock SET status='Reconciled' WHERE id=?",
+                        (int(s["id"]),),
+                    )
         if not dry_run:
             conn.commit()
     except Exception as e:
