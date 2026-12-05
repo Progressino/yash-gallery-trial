@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import api from '../api/client'
 import { useTrackTab } from '../lib/usageTracker'
+import FabricOpsReports from './FabricOpsReports'
 
 type PcodeOption = { value: string; primary: string; secondary: string; haystack: string }
 
@@ -107,7 +108,7 @@ const CATEGORY_LABEL: Record<StockCategory, string> = {
   grey: 'Grey Fabric',
   all: 'All',
 }
-type View = 'stock' | 'ledger'
+type View = 'stock' | 'ledger' | 'reports'
 
 interface Dashboard {
   from_date: string
@@ -546,10 +547,10 @@ export default function FabricWarehouse() {
       {/* View switch */}
       <div ref={ledgerRef} className="flex items-center justify-between gap-2 print:hidden">
         <div className="inline-flex rounded-lg border bg-white overflow-hidden text-sm">
-          {(['stock', 'ledger'] as View[]).map(v => (
+          {(['stock', 'ledger', 'reports'] as View[]).map(v => (
             <button key={v} type="button" onClick={() => setView(v)}
               className={`px-4 py-1.5 ${view === v ? 'bg-[#002B5B] text-white' : 'text-gray-700 hover:bg-gray-50'}`}>
-              {v === 'stock' ? 'Stock by P-Code' : 'Ledger'}
+              {v === 'stock' ? 'Stock by P-Code' : v === 'ledger' ? 'Ledger' : 'Reports'}
             </button>
           ))}
         </div>
@@ -768,6 +769,8 @@ export default function FabricWarehouse() {
           )}
         </div>
       )}
+
+      {view === 'reports' && <FabricOpsReports />}
 
       <p className="text-[11px] text-gray-400 print:hidden">
         Read-only view. Reservations (SO / Advance) reduce Free only and are never counted as OUT.

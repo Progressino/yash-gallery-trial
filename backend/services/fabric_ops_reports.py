@@ -1,0 +1,896 @@
+"""Read-only fabric operations reports.
+
+Checking, aging, printing job orders, grey issue pending, and processor stock
+are calculated from Sales Orders, BOM, Printing Job Orders, Material Issue,
+GRN and fabric stock. Nothing here posts stock.
+
+A grey requirement is counted once: printed metres still not allocated on the
+Sales Order, converted by the P-Code BOM. An existing Job Order reduces that
+pending figure by grey already issued. It is not added again.
+
+Processor advance is only grey already issued above the Job Order input.
+It is shown, and it is not deducted from the purchase requirement.
+"""
+from __future__ import annotations
+
+import csv
+import io
+import sqlite3
+from datetime import date, datetime
+from typing import Any, Iterable
+
+from ..db import grey_db, item_db, purchase_db, sales_db
+
+BUCKETS = ("0-7 Days", "8-15 Days", "16-30 Days", "Above 30 Days", "Undated")
+ISSUED_MIN = ("Confirmed", "Issued")
+OPEN_RES = ("Active", "JO Created", "CUTTING_ISSUED", "Issued", "Consumed")
+_EPS = 0.05
+
+
+def _r(n: float) -> float:
+    return round(float(n or 0), 3)
+
+
+def _today() -> date:
+    return date.today()
+
+
+def _parse(d: str) -> date | None:
+    s = (d or "").strip()[:10]
+    if len(s) < 10:
+        return None
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _days(start: str, today: date | None = None) -> int | None:
+    d = _parse(start)
+    if not d:
+        return None
+    return max(0, ((today or _today()) - d).days)
+
+
+def bucket_for(days: int | None) -> str:
+    if days is None:
+        return "Undated"
+    if days <= 7:
+        return "0-7 Days"
+    if days <= 15:
+        return "8-15 Days"
+    if days <= 30:
+        return "16-30 Days"
+    return "Above 30 Days"
+
+
+def _like(q: str, *vals: str) -> bool:
+    needle = (q or "").strip().lower()
+    if not needle:
+        return True
+    return any(needle in (v or "").lower() for v in vals)
+
+
+def _rows(conn: sqlite3.Connection, sql: str, params: tuple = ()) -> list[dict]:
+    try:
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+    except sqlite3.Error:
+        return []
+
+
+# ── Checking ────────────────────────────────────────────────────────────────
+
+def _check_lines() -> list[dict]:
+    out: list[dict] = []
+    conn = grey_db._connect()
+    try:
+        for r in _rows(
+            conn,
+            """SELECT check_date AS txn_date, fabric_code, fabric_name, printer,
+                      checked_qty, passed_qty, rejected_qty, remarks, 'Grey QC' AS source
+               FROM fabric_check_log""",
+        ):
+            if float(r.get("checked_qty") or 0) <= 0 and float(r.get("passed_qty") or 0) <= 0:
+                continue
+            out.append(r)
+        for r in _rows(
+            conn,
+            """SELECT qc_date AS txn_date, fabric_code, fabric_name, printer,
+                      passed_qty AS checked_qty, passed_qty, failed_qty AS rejected_qty,
+                      grn_ref, jwo_ref, 'Printed QC' AS source
+               FROM printed_fabric_stock
+               WHERE COALESCE(qc_date,'') != '' AND COALESCE(passed_qty,0) > 0.001""",
+        ):
+            out.append(r)
+    finally:
+        conn.close()
+    return out
+
+
+def checking_report(*, from_date: str = "", to_date: str = "", pcode: str = "", view: str = "date") -> dict:
+    lines = []
+    for r in _check_lines():
+        day = (r.get("txn_date") or "")[:10]
+        if from_date and day and day < from_date:
+            continue
+        if to_date and day and day > to_date:
+            continue
+        if not _like(pcode, r.get("fabric_code") or "", r.get("fabric_name") or ""):
+            continue
+        lines.append({
+            "date": day,
+            "fabric_code": r.get("fabric_code") or "",
+            "fabric_name": r.get("fabric_name") or "",
+            "printer": r.get("printer") or "",
+            "checked_qty": _r(r.get("checked_qty") or 0),
+            "passed_qty": _r(r.get("passed_qty") or 0),
+            "rejected_qty": _r(r.get("rejected_qty") or 0),
+            "source": r.get("source") or "",
+            "grn_ref": r.get("grn_ref") or "",
+            "jwo_ref": r.get("jwo_ref") or "",
+            "remarks": r.get("remarks") or "",
+        })
+    if view == "pcode":
+        grouped: dict[str, dict] = {}
+        for ln in lines:
+            g = grouped.setdefault(ln["fabric_code"], {
+                "fabric_code": ln["fabric_code"],
+                "fabric_name": ln["fabric_name"],
+                "checked_qty": 0.0,
+                "passed_qty": 0.0,
+                "rejected_qty": 0.0,
+                "lines": 0,
+            })
+            g["checked_qty"] = _r(g["checked_qty"] + ln["checked_qty"])
+            g["passed_qty"] = _r(g["passed_qty"] + ln["passed_qty"])
+            g["rejected_qty"] = _r(g["rejected_qty"] + ln["rejected_qty"])
+            g["lines"] += 1
+        rows = sorted(grouped.values(), key=lambda x: x["fabric_code"])
+    else:
+        grouped = {}
+        for ln in lines:
+            g = grouped.setdefault(ln["date"] or "Undated", {
+                "date": ln["date"] or "Undated",
+                "checked_qty": 0.0,
+                "passed_qty": 0.0,
+                "rejected_qty": 0.0,
+                "fabrics": 0,
+            })
+            g["checked_qty"] = _r(g["checked_qty"] + ln["checked_qty"])
+            g["passed_qty"] = _r(g["passed_qty"] + ln["passed_qty"])
+            g["rejected_qty"] = _r(g["rejected_qty"] + ln["rejected_qty"])
+            g["fabrics"] += 1
+        rows = sorted(grouped.values(), key=lambda x: x["date"], reverse=True)
+    return {
+        "view": view,
+        "rows": rows,
+        "lines": lines,
+        "totals": {
+            "checked_qty": _r(sum(x["checked_qty"] for x in lines)),
+            "passed_qty": _r(sum(x["passed_qty"] for x in lines)),
+            "rejected_qty": _r(sum(x["rejected_qty"] for x in lines)),
+        },
+    }
+
+
+def live_checked_unchecked(pcode: str = "") -> list[dict]:
+    """Current checked and unchecked metres, one row per fabric code."""
+    from . import fabric_warehouse as fw
+
+    merged: dict[str, dict] = {}
+    for cat in ("sfg", "grey"):
+        for r in fw.stock_by_pcode(pcode=pcode, stock_category=cat):
+            code = r["pcode"]
+            row = merged.setdefault(code, {
+                "fabric_code": code,
+                "fabric_name": r.get("name") or code,
+                "checked_qty": 0.0,
+                "unchecked_qty": 0.0,
+                "category": cat,
+            })
+            row["checked_qty"] = _r(row["checked_qty"] + float(r.get("checked") or 0))
+            row["unchecked_qty"] = _r(row["unchecked_qty"] + float(r.get("unchecked") or 0))
+    return [r for r in merged.values() if r["checked_qty"] > _EPS or r["unchecked_qty"] > _EPS]
+
+
+# ── Aging ────────────────────────────────────────────────────────────────────
+
+def _unchecked_lines() -> list[dict]:
+    conn = grey_db._connect()
+    try:
+        rows = _rows(
+            conn,
+            """SELECT fabric_code, fabric_name, qty, receive_date, printer, jwo_ref, grn_ref,
+                      'Unchecked' AS stage
+               FROM printed_fabric_stock
+               WHERE status='Unchecked' AND COALESCE(qty,0) > 0.001""",
+        )
+        rows += _rows(
+            conn,
+            """SELECT fabric_code, fabric_name, qty, receive_date, printer, jwo_ref, '' AS grn_ref,
+                      'Unchecked' AS stage
+               FROM grey_unchecked_stock
+               WHERE COALESCE(qty,0) > 0.001""",
+        )
+    finally:
+        conn.close()
+    return rows
+
+
+def _checked_lines() -> list[dict]:
+    """Current checked balance, aged from the latest QC / check date for that code."""
+    conn = grey_db._connect()
+    try:
+        printed_dates = {
+            r["fabric_code"]: r["d"]
+            for r in _rows(
+                conn,
+                """SELECT fabric_code, MAX(qc_date) AS d FROM printed_fabric_stock
+                   WHERE COALESCE(qc_date,'') != '' GROUP BY fabric_code""",
+            )
+        }
+        grey_dates = {
+            r["fabric_code"]: r["d"]
+            for r in _rows(
+                conn,
+                """SELECT fabric_code, MAX(check_date) AS d FROM fabric_check_log
+                   GROUP BY fabric_code""",
+            )
+        }
+        checked = _rows(
+            conn,
+            """SELECT fabric_code, fabric_name,
+                      COALESCE(passed_qty, checked_qty, 0) AS qty
+               FROM printed_fabric_checked_stock
+               WHERE COALESCE(passed_qty, checked_qty, 0) > 0.001""",
+        )
+        for r in checked:
+            r["stage"] = "Checked"
+            r["as_of"] = printed_dates.get(r["fabric_code"]) or ""
+            r["ref"] = ""
+        grey = _rows(
+            conn,
+            """SELECT fabric_code, fabric_name,
+                      COALESCE(passed_qty, checked_qty, 0) AS qty
+               FROM fabric_checked_stock
+               WHERE COALESCE(passed_qty, checked_qty, 0) > 0.001""",
+        )
+        for r in grey:
+            r["stage"] = "Checked"
+            r["as_of"] = grey_dates.get(r["fabric_code"]) or ""
+            r["ref"] = ""
+    finally:
+        conn.close()
+    return checked + grey
+
+
+def _ready_lines() -> list[dict]:
+    conn = grey_db._connect()
+    try:
+        return _rows(
+            conn,
+            """SELECT fabric_code, fabric_name, qty, reserved_date AS as_of,
+                      so_number, sku, 'Ready to Cut' AS stage
+               FROM printed_fabric_reservations
+               WHERE status='Active'
+                 AND COALESCE(reservation_kind,'so') != 'advance'
+                 AND TRIM(COALESCE(so_number,'')) != ''
+                 AND COALESCE(qty,0) > 0.001""",
+        )
+    finally:
+        conn.close()
+
+
+def aging_report(*, stage: str = "unchecked", bucket: str = "", pcode: str = "") -> dict:
+    stage = (stage or "unchecked").lower()
+    today = _today()
+    if stage == "checked":
+        raw = _checked_lines()
+        date_key = "as_of"
+    elif stage == "ready":
+        raw = _ready_lines()
+        date_key = "as_of"
+    else:
+        stage = "unchecked"
+        raw = _unchecked_lines()
+        date_key = "receive_date"
+    lines = []
+    for r in raw:
+        if not _like(pcode, r.get("fabric_code") or "", r.get("fabric_name") or ""):
+            continue
+        days = _days(r.get(date_key) or "", today)
+        b = bucket_for(days)
+        if bucket and b != bucket:
+            continue
+        lines.append({
+            "stage": stage,
+            "fabric_code": r.get("fabric_code") or "",
+            "fabric_name": r.get("fabric_name") or "",
+            "qty": _r(r.get("qty") or 0),
+            "as_of": (r.get(date_key) or "")[:10],
+            "age_days": days if days is not None else "",
+            "bucket": b,
+            "printer": r.get("printer") or "",
+            "so_number": r.get("so_number") or "",
+            "sku": r.get("sku") or "",
+            "jwo_ref": r.get("jwo_ref") or "",
+            "grn_ref": r.get("grn_ref") or "",
+        })
+    grouped: dict[str, dict] = {}
+    for ln in lines:
+        g = grouped.setdefault(ln["bucket"], {"bucket": ln["bucket"], "qty": 0.0, "fabrics": 0})
+        g["qty"] = _r(g["qty"] + ln["qty"])
+        g["fabrics"] += 1
+    order = {b: i for i, b in enumerate(BUCKETS)}
+    rows = sorted(grouped.values(), key=lambda x: order.get(x["bucket"], 99))
+    return {
+        "stage": stage,
+        "buckets": rows,
+        "lines": lines,
+        "total_qty": _r(sum(x["qty"] for x in lines)),
+    }
+
+
+# ── Printing job orders ──────────────────────────────────────────────────────
+
+def _issued_by_jwo() -> dict[tuple[str, str], dict]:
+    conn = purchase_db._connect()
+    try:
+        rows = _rows(
+            conn,
+            """SELECT mn.jwo_reference, mn.min_date, mn.min_number, mn.to_vendor,
+                      ml.material_code, ml.issue_qty
+               FROM material_issue_notes mn
+               JOIN min_lines ml ON ml.min_id = mn.id
+               WHERE mn.status IN ('Confirmed','Issued')""",
+        )
+    finally:
+        conn.close()
+    out: dict[tuple[str, str], dict] = {}
+    for r in rows:
+        key = ((r.get("jwo_reference") or "").strip(), (r.get("material_code") or "").strip())
+        slot = out.setdefault(key, {"qty": 0.0, "date": "", "refs": []})
+        slot["qty"] = _r(slot["qty"] + float(r.get("issue_qty") or 0))
+        day = (r.get("min_date") or "")[:10]
+        if day and (not slot["date"] or day < slot["date"]):
+            slot["date"] = day
+        if r.get("min_number") and r["min_number"] not in slot["refs"]:
+            slot["refs"].append(r["min_number"])
+    return out
+
+
+def _grn_by_jwo() -> dict[tuple[str, str], float]:
+    conn = purchase_db._connect()
+    try:
+        rows = _rows(
+            conn,
+            """SELECT gh.reference_number AS jwo, gl.material_code, SUM(gl.accepted_qty) AS qty
+               FROM grn_lines gl
+               JOIN grn_headers gh ON gh.id = gl.grn_id
+               WHERE gh.grn_type='JWO Receipt' AND gh.status NOT IN ('Cancelled','Rejected')
+               GROUP BY gh.reference_number, gl.material_code""",
+        )
+    finally:
+        conn.close()
+    return {((r.get("jwo") or "").strip(), (r.get("material_code") or "").strip()): _r(r.get("qty") or 0) for r in rows}
+
+
+def printing_jo_lines(
+    *,
+    from_date: str = "",
+    to_date: str = "",
+    processor: str = "",
+    grey_code: str = "",
+    pcode: str = "",
+    status: str = "",
+) -> list[dict]:
+    today = _today()
+    issued = _issued_by_jwo()
+    received_map = _grn_by_jwo()
+    conn = purchase_db._connect()
+    try:
+        headers = _rows(conn, "SELECT * FROM jwo_headers WHERE COALESCE(status,'') != 'Cancelled'")
+        line_rows = _rows(conn, "SELECT * FROM jwo_lines")
+    finally:
+        conn.close()
+    by_jwo: dict[int, list[dict]] = {}
+    for ln in line_rows:
+        by_jwo.setdefault(int(ln["jwo_id"]), []).append(ln)
+    want = (status or "").strip().lower()
+    out = []
+    for h in headers:
+        jwo_date = (h.get("jwo_date") or "")[:10]
+        if from_date and jwo_date and jwo_date < from_date:
+            continue
+        if to_date and jwo_date and jwo_date > to_date:
+            continue
+        if not _like(processor, h.get("processor_name") or ""):
+            continue
+        for ln in by_jwo.get(int(h["id"]), []):
+            grey = (ln.get("input_material") or "").strip()
+            printed = (ln.get("output_material") or "").strip()
+            if not _like(grey_code, grey):
+                continue
+            if not _like(pcode, printed):
+                continue
+            required = float(ln.get("input_qty") or 0)
+            output = float(ln.get("output_qty") or 0)
+            iss = issued.get((h.get("jwo_number") or "", grey), {"qty": 0.0, "date": "", "refs": []})
+            issued_qty = float(iss["qty"])
+            received = float(received_map.get((h.get("jwo_number") or "", printed), 0))
+            balance_issue = _r(max(0.0, required - issued_qty))
+            pending_recv = _r(max(0.0, output - received))
+            header_status = (h.get("status") or "").strip()
+            closed = header_status.lower() in ("closed", "complete", "completed")
+            if closed or (output > 0 and received + _EPS >= output):
+                state = "Completed"
+            elif issued_qty <= _EPS:
+                state = "Issue pending"
+            elif issued_qty + _EPS < required:
+                state = "Partially issued"
+            elif received > _EPS:
+                state = "Partially received"
+            else:
+                state = "Under processing"
+            due = (h.get("expected_return_date") or "")[:10]
+            overdue = 0
+            delayed = False
+            if state != "Completed" and due:
+                gap = _days(due, today)
+                if gap is not None and _parse(due) and _parse(due) < today:
+                    overdue = gap
+                    delayed = overdue > 0
+            if delayed and state not in ("Completed",):
+                display = "Delayed"
+            else:
+                display = state
+            if want and want not in (display.lower(), state.lower()):
+                continue
+            pending_days = _days(jwo_date, today)
+            out.append({
+                "jwo_number": h.get("jwo_number") or "",
+                "jwo_date": jwo_date,
+                "processor_name": h.get("processor_name") or "",
+                "so_reference": h.get("so_reference") or "",
+                "expected_return_date": due,
+                "header_status": header_status,
+                "grey_code": grey,
+                "pcode": printed,
+                "grey_required": _r(required),
+                "grey_issued": _r(issued_qty),
+                "grey_balance": balance_issue,
+                "issue_date": iss.get("date") or "",
+                "min_refs": ", ".join(iss.get("refs") or []),
+                "output_qty": _r(output),
+                "printed_received": _r(received),
+                "printed_pending": pending_recv,
+                "under_processing": _r(pending_recv if issued_qty > _EPS and state != "Completed" else 0),
+                "state": state,
+                "display_status": display,
+                "delayed": delayed,
+                "pending_days": pending_days if pending_days is not None else "",
+                "overdue_days": overdue,
+            })
+    return out
+
+
+def printing_jo_report(**kwargs) -> dict:
+    lines = printing_jo_lines(**kwargs)
+    return {
+        "rows": lines,
+        "totals": {
+            "job_orders": len({r["jwo_number"] for r in lines}),
+            "grey_required": _r(sum(r["grey_required"] for r in lines)),
+            "grey_issued": _r(sum(r["grey_issued"] for r in lines)),
+            "grey_balance": _r(sum(r["grey_balance"] for r in lines)),
+            "printed_received": _r(sum(r["printed_received"] for r in lines)),
+            "printed_pending": _r(sum(r["printed_pending"] for r in lines)),
+            "issue_pending": sum(1 for r in lines if r["state"] == "Issue pending"),
+            "partially_issued": sum(1 for r in lines if r["state"] == "Partially issued"),
+            "under_processing": sum(1 for r in lines if r["state"] == "Under processing"),
+            "partially_received": sum(1 for r in lines if r["state"] == "Partially received"),
+            "completed": sum(1 for r in lines if r["state"] == "Completed"),
+            "delayed": sum(1 for r in lines if r["delayed"]),
+        },
+    }
+
+
+def printing_jo_detail(jwo_number: str) -> dict:
+    num = (jwo_number or "").strip()
+    lines = [r for r in printing_jo_lines() if r["jwo_number"] == num]
+    return {"jwo_number": num, "rows": lines}
+
+
+# ── Grey issue pending (counted once) ────────────────────────────────────────
+
+def _item_conn():
+    return item_db._connect()
+
+
+def _components(conn, item_id: int) -> list[dict]:
+    bom = conn.execute(
+        "SELECT id FROM bom_headers WHERE item_id=? AND is_default=1 LIMIT 1", (item_id,)
+    ).fetchone() or conn.execute(
+        "SELECT id FROM bom_headers WHERE item_id=? LIMIT 1", (item_id,)
+    ).fetchone()
+    if not bom:
+        return []
+    types = {int(r["id"]): (r["code"] or "").upper() for r in conn.execute("SELECT id, code FROM item_types")}
+    out = []
+    for ln in conn.execute("SELECT * FROM bom_lines WHERE bom_id=?", (int(bom["id"]),)).fetchall():
+        ctype = (ln["component_type"] or "RM").upper()
+        if ctype in ("SVC", "SERVICE", "PROCESS"):
+            continue
+        code, name, tcode, stock = "", "", "", 0.0
+        if ln["component_item_id"]:
+            it = conn.execute(
+                "SELECT item_code, item_name, item_type_id, stock FROM items WHERE id=?",
+                (int(ln["component_item_id"]),),
+            ).fetchone()
+            if it:
+                code = it["item_code"] or ""
+                name = it["item_name"] or ""
+                tcode = types.get(int(it["item_type_id"] or 0), "")
+                stock = float(it["stock"] or 0)
+        if not code:
+            raw = ln["component_name"] or ""
+            code = raw.split(" — ")[0].strip() if " — " in raw else raw
+        factor = float(ln["quantity"] or 0) * (
+            1 + float(ln["shrinkage_pct"] or 0) / 100 + float(ln["wastage_pct"] or 0) / 100
+        )
+        out.append({
+            "code": code,
+            "name": name or code,
+            "type": tcode or ctype,
+            "per": factor,
+            "stock": stock,
+        })
+    return out
+
+
+def _printed_allocated() -> dict[tuple[str, str], float]:
+    conn = grey_db._connect()
+    try:
+        rows = _rows(
+            conn,
+            f"""SELECT so_number, fabric_code, SUM(qty) AS qty
+                FROM printed_fabric_reservations
+                WHERE status IN ({','.join('?' * len(OPEN_RES))})
+                GROUP BY so_number, fabric_code""",
+            OPEN_RES,
+        )
+    finally:
+        conn.close()
+    return {((r.get("so_number") or "").strip(), (r.get("fabric_code") or "").strip()): _r(r.get("qty") or 0) for r in rows}
+
+
+def _open_pr_by_code() -> dict[str, float]:
+    conn = purchase_db._connect()
+    try:
+        rows = _rows(
+            conn,
+            """SELECT pl.material_code,
+                      SUM(CASE WHEN COALESCE(pl.required_qty,0) > COALESCE(pl.po_qty,0)
+                               THEN COALESCE(pl.required_qty,0) - COALESCE(pl.po_qty,0) ELSE 0 END) AS qty
+               FROM pr_lines pl
+               JOIN pr_headers ph ON ph.id = pl.pr_id
+               WHERE COALESCE(ph.status,'') NOT IN ('Rejected','Cancelled','Closed','PO Created')
+               GROUP BY pl.material_code""",
+        )
+    finally:
+        conn.close()
+    return {(r.get("material_code") or "").strip(): _r(r.get("qty") or 0) for r in rows}
+
+
+def _so_matches(so_reference: str, so_number: str) -> bool:
+    ref = (so_reference or "").strip()
+    so = (so_number or "").strip()
+    if not so:
+        return False
+    if ref == so:
+        return True
+    parts = [p.strip() for p in ref.replace(";", ",").split(",")]
+    return so in parts
+
+
+def grey_issue_pending(
+    *,
+    from_date: str = "",
+    to_date: str = "",
+    so_number: str = "",
+    grey_code: str = "",
+    pcode: str = "",
+    processor: str = "",
+    jo_created: str = "",
+    availability: str = "",
+    pending_kind: str = "",
+) -> dict:
+    """One row per Sales Order + P-Code + grey. Job Orders do not add a second row."""
+    alloc = _printed_allocated()
+    jo = printing_jo_lines()
+    pr = _open_pr_by_code()
+    try:
+        orders = sales_db.get_open_orders()
+    except Exception:
+        orders = []
+    ic = _item_conn()
+    try:
+        items = {
+            r["item_code"]: r
+            for r in ic.execute("SELECT id, item_code, item_name, stock FROM items").fetchall()
+        }
+        # printed_req / grey_per accumulated per SO + P-Code
+        acc: dict[tuple[str, str], dict] = {}
+        for line in orders:
+            so = (line.get("so_number") or "").strip()
+            so_date = (line.get("so_date") or "")[:10]
+            if from_date and so_date and so_date < from_date:
+                continue
+            if to_date and so_date and so_date > to_date:
+                continue
+            if so_number and so_number.strip().lower() not in so.lower():
+                continue
+            sku = (line.get("sku") or "").strip()
+            fg = items.get(sku)
+            if not fg:
+                continue
+            remain = float(line.get("qty") or 0) - float(line.get("produced_qty") or 0)
+            if remain <= _EPS:
+                continue
+            for comp in _components(ic, int(fg["id"])):
+                if comp["type"] not in ("SFG", "PRINTED", "PF"):
+                    continue
+                printed_req = comp["per"] * remain
+                greys = [g for g in _components(ic, int(items[comp["code"]]["id"]))] if comp["code"] in items else []
+                greys = [g for g in greys if g["type"] in ("GF", "GREY", "GREIGE")]
+                grey = max(greys, key=lambda g: g["per"]) if greys else None
+                key = (so, comp["code"])
+                slot = acc.setdefault(key, {
+                    "so_number": so,
+                    "so_date": so_date,
+                    "pcode": comp["code"],
+                    "pcode_name": comp["name"],
+                    "grey_code": grey["code"] if grey else "",
+                    "grey_name": grey["name"] if grey else "",
+                    "printed_required": 0.0,
+                    "grey_per_printed": grey["per"] if grey else 1.0,
+                    "inhouse_stock": float(grey["stock"]) if grey else 0.0,
+                })
+                slot["printed_required"] = _r(slot["printed_required"] + printed_req)
+    finally:
+        ic.close()
+
+    # Advance pool: grey issued above the job input, by processor + grey. Not deducted.
+    adv: dict[str, list[dict]] = {}
+    by_proc_grey: dict[tuple[str, str], float] = {}
+    for r in jo:
+        extra = max(0.0, float(r["grey_issued"]) - float(r["grey_required"]))
+        if extra <= _EPS or not r["grey_code"]:
+            continue
+        key = (r["processor_name"], r["grey_code"])
+        by_proc_grey[key] = by_proc_grey.get(key, 0.0) + extra
+    for (proc, grey), extra in by_proc_grey.items():
+        adv.setdefault(grey, []).append({"processor": proc, "qty": _r(extra)})
+
+    rows = []
+    for (so, pcode_code), slot in acc.items():
+        if not _like(pcode, slot["pcode"], slot["pcode_name"]):
+            continue
+        if not _like(grey_code, slot["grey_code"], slot["grey_name"]):
+            continue
+        printed_alloc = float(alloc.get((so, pcode_code), 0))
+        printed_balance = _r(max(0.0, slot["printed_required"] - printed_alloc))
+        grey_required = _r(printed_balance * float(slot["grey_per_printed"] or 1))
+        matched = [
+            r for r in jo
+            if r["pcode"] == pcode_code and _so_matches(r["so_reference"], so)
+            and (not slot["grey_code"] or r["grey_code"] == slot["grey_code"])
+        ]
+        issued = _r(sum(r["grey_issued"] for r in matched))
+        # Issued grey covers the requirement once. Do not add the JO input again.
+        pending = _r(max(0.0, grey_required - issued))
+        if pending <= _EPS:
+            continue
+        jo_yes = bool(matched)
+        if processor.strip() and not any(_like(processor, r["processor_name"]) for r in matched):
+            continue
+        rows.append({
+            **slot,
+            "printed_required": _r(slot["printed_required"]),
+            "printed_allocated": _r(min(printed_alloc, slot["printed_required"])),
+            "printed_balance": printed_balance,
+            "grey_required": grey_required,
+            "jo_created": "Created" if jo_yes else "Not created",
+            "jwo_numbers": ", ".join(sorted({r["jwo_number"] for r in matched})),
+            "processor_name": ", ".join(sorted({r["processor_name"] for r in matched if r["processor_name"]})),
+            "grey_issued": issued,
+            "advance_allocated": 0.0,
+            "grey_issue_pending": pending,
+            "processor_advance": adv.get(slot["grey_code"], []),
+            "processor_advance_qty": _r(sum(a["qty"] for a in adv.get(slot["grey_code"], []))),
+            "pending_days": _days(slot["so_date"]) if slot["so_date"] else "",
+            "pending_pr": pr.get(slot["grey_code"], 0.0),
+        })
+
+    # Waterfall in-house stock so the same metres are not issuable twice.
+    rows.sort(key=lambda r: (r["so_date"] or "9999", r["so_number"], r["pcode"]))
+    pool: dict[str, float] = {}
+    for r in rows:
+        code = r["grey_code"]
+        if code not in pool:
+            pool[code] = max(0.0, float(r["inhouse_stock"] or 0))
+        take = _r(min(r["grey_issue_pending"], pool.get(code, 0)))
+        pool[code] = _r(pool.get(code, 0) - take)
+        r["inhouse_available"] = _r(r["inhouse_stock"])
+        r["immediately_issuable"] = take
+        r["balance_shortage"] = _r(r["grey_issue_pending"] - take)
+        r["purchase_requirement"] = r["balance_shortage"]
+        if r["immediately_issuable"] + _EPS >= r["grey_issue_pending"]:
+            r["availability"] = "Fully available"
+        elif r["immediately_issuable"] > _EPS:
+            r["availability"] = "Partially available"
+        else:
+            r["availability"] = "Not available"
+    jo_flag = jo_created.strip().lower()
+    if jo_flag in ("yes", "created"):
+        rows = [r for r in rows if r["jo_created"] == "Created"]
+    elif jo_flag in ("no", "not created"):
+        rows = [r for r in rows if r["jo_created"] == "Not created"]
+    want_av = (availability or "").strip().lower()
+    if want_av:
+        rows = [r for r in rows if want_av in r["availability"].lower()]
+    kind = (pending_kind or "").strip().lower()
+    if kind in ("available", "against available"):
+        rows = [r for r in rows if r["immediately_issuable"] > _EPS]
+    elif kind in ("shortage", "material shortage"):
+        rows = [r for r in rows if r["balance_shortage"] > _EPS]
+
+    summary: dict[str, dict] = {}
+    for r in rows:
+        g = summary.setdefault(r["grey_code"] or "(no grey)", {
+            "grey_code": r["grey_code"],
+            "grey_name": r["grey_name"],
+            "grey_issue_pending": 0.0,
+            "inhouse_available": _r(r["inhouse_stock"]),
+            "immediately_issuable": 0.0,
+            "balance_shortage": 0.0,
+            "processor_advance_qty": r["processor_advance_qty"],
+            "purchase_requirement": 0.0,
+            "pending_pr": r["pending_pr"],
+            "lines": 0,
+        })
+        g["grey_issue_pending"] = _r(g["grey_issue_pending"] + r["grey_issue_pending"])
+        g["immediately_issuable"] = _r(g["immediately_issuable"] + r["immediately_issuable"])
+        g["balance_shortage"] = _r(g["balance_shortage"] + r["balance_shortage"])
+        g["purchase_requirement"] = _r(g["purchase_requirement"] + r["purchase_requirement"])
+        g["lines"] += 1
+    summary_rows = sorted(summary.values(), key=lambda x: x["grey_code"])
+    totals = {
+        "grey_issue_pending": _r(sum(r["grey_issue_pending"] for r in summary_rows)),
+        "inhouse_available": _r(sum(r["inhouse_available"] for r in summary_rows)),
+        "immediately_issuable": _r(sum(r["immediately_issuable"] for r in summary_rows)),
+        "balance_shortage": _r(sum(r["balance_shortage"] for r in summary_rows)),
+        "purchase_requirement": _r(sum(r["purchase_requirement"] for r in summary_rows)),
+        "processor_advance_qty": _r(sum(r["processor_advance_qty"] for r in summary_rows)),
+    }
+    return {
+        "rows": rows,
+        "summary": summary_rows,
+        "totals": totals,
+        "note": (
+            "Each Sales Order and P-Code is counted once. "
+            "Grey already issued on a Printing Job Order reduces the pending issue. "
+            "Processor advance (extra grey already with a processor) is shown and is not deducted."
+        ),
+    }
+
+
+# ── Processor ────────────────────────────────────────────────────────────────
+
+def processor_report(*, processor: str = "", grey_code: str = "", pcode: str = "") -> dict:
+    lines = printing_jo_lines(processor=processor, grey_code=grey_code, pcode=pcode)
+    grouped: dict[str, dict] = {}
+    for r in lines:
+        name = r["processor_name"] or "(no processor)"
+        g = grouped.setdefault(name, {
+            "processor_name": name,
+            "grey_issued": 0.0,
+            "grey_required": 0.0,
+            "printed_received": 0.0,
+            "printed_pending": 0.0,
+            "under_processing": 0.0,
+            "open_orders": 0,
+            "delayed_orders": 0,
+            "job_orders": set(),
+            "oldest_issue": "",
+        })
+        g["grey_issued"] = _r(g["grey_issued"] + r["grey_issued"])
+        g["grey_required"] = _r(g["grey_required"] + r["grey_required"])
+        g["advance_grey"] = _r(g.get("advance_grey", 0) + max(0.0, r["grey_issued"] - r["grey_required"]))
+        g["allocated_to_jobs"] = _r(g.get("allocated_to_jobs", 0) + min(r["grey_issued"], r["grey_required"]))
+        g["printed_received"] = _r(g["printed_received"] + r["printed_received"])
+        g["printed_pending"] = _r(g["printed_pending"] + r["printed_pending"])
+        g["under_processing"] = _r(g["under_processing"] + r["under_processing"])
+        if r["jwo_number"] not in g["job_orders"]:
+            g["job_orders"].add(r["jwo_number"])
+            if r["state"] != "Completed":
+                g["open_orders"] += 1
+            if r["delayed"]:
+                g["delayed_orders"] += 1
+        if r["issue_date"] and (not g["oldest_issue"] or r["issue_date"] < g["oldest_issue"]):
+            g["oldest_issue"] = r["issue_date"]
+    rows = []
+    for g in grouped.values():
+        issued = g["grey_issued"]
+        allocated = _r(g.get("allocated_to_jobs") or 0)
+        advance = _r(g.get("advance_grey") or 0)
+        days = _days(g["oldest_issue"]) if g["oldest_issue"] else ""
+        rows.append({
+            "processor_name": g["processor_name"],
+            "grey_issued": issued,
+            "allocated_to_jobs": allocated,
+            "advance_grey": advance,
+            "advance_rfd": 0.0,
+            "under_processing": g["under_processing"],
+            "printed_received": g["printed_received"],
+            "printed_pending": g["printed_pending"],
+            "open_orders": g["open_orders"],
+            "delayed_orders": g["delayed_orders"],
+            "days_with_processor": days,
+            "advance_bucket": bucket_for(days if isinstance(days, int) and advance > _EPS else None) if advance > _EPS else "",
+        })
+    rows.sort(key=lambda r: r["processor_name"])
+    return {
+        "rows": rows,
+        "lines": lines,
+        "note": "Advance grey is metres issued above the Job Order. Advance RFD is not posted yet.",
+    }
+
+
+def processor_detail(processor: str) -> dict:
+    name = (processor or "").strip()
+    rep = processor_report(processor=name)
+    lines = [r for r in rep["lines"] if (r["processor_name"] or "") == name or name.lower() in (r["processor_name"] or "").lower()]
+    return {"processor_name": name, "rows": lines}
+
+
+def ops_summary() -> dict:
+    live = live_checked_unchecked()
+    pending = grey_issue_pending()
+    jo = printing_jo_report()
+    return {
+        "checked_qty": _r(sum(r["checked_qty"] for r in live)),
+        "unchecked_qty": _r(sum(r["unchecked_qty"] for r in live)),
+        "grey_issue_pending": pending["totals"]["grey_issue_pending"],
+        "immediately_issuable": pending["totals"]["immediately_issuable"],
+        "purchase_requirement": pending["totals"]["purchase_requirement"],
+        "processor_advance_qty": pending["totals"]["processor_advance_qty"],
+        "open_job_orders": jo["totals"]["job_orders"] - jo["totals"]["completed"],
+        "delayed_job_orders": jo["totals"]["delayed"],
+        "printing_pending_receive": jo["totals"]["printed_pending"],
+    }
+
+
+def export_table(rows: Iterable[dict], title: str = "Report") -> tuple[bytes, bytes]:
+    data = list(rows)
+    headers = list(data[0].keys()) if data else ["empty"]
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(headers)
+    for r in data:
+        w.writerow([r.get(h, "") if not isinstance(r.get(h), (list, dict)) else "" for h in headers])
+    csv_bytes = ("\ufeff" + buf.getvalue()).encode("utf-8")
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = (title or "Report")[:31]
+    ws.append(headers)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    for r in data:
+        ws.append([r.get(h, "") if not isinstance(r.get(h), (list, dict)) else "" for h in headers])
+    out = io.BytesIO()
+    wb.save(out)
+    return csv_bytes, out.getvalue()

@@ -11,6 +11,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import Response
 
+from ..services import fabric_ops_reports as ops
 from ..services import fabric_warehouse as fw
 
 router = APIRouter()
@@ -154,3 +155,147 @@ def export_ledger(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="{name}.xlsx"'},
     )
+
+
+def _file(fmt: str, rows: list, title: str):
+    csv_bytes, xlsx = ops.export_table(rows, title)
+    name = f"{title}_{fw.stamp()}".replace(" ", "_")
+    if fmt == "csv":
+        return Response(
+            content=csv_bytes,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{name}.csv"'},
+        )
+    return Response(
+        content=xlsx,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{name}.xlsx"'},
+    )
+
+
+@router.get("/ops/summary")
+def ops_summary():
+    return ops.ops_summary()
+
+
+@router.get("/ops/checking")
+def ops_checking(from_date: str = "", to_date: str = "", pcode: str = "", view: str = "date"):
+    data = ops.checking_report(
+        from_date=_d(from_date, "from_date"), to_date=_d(to_date, "to_date"), pcode=pcode, view=view,
+    )
+    live = ops.live_checked_unchecked(pcode)
+    return {**data, "live": live}
+
+
+@router.get("/ops/aging")
+def ops_aging(stage: str = "unchecked", bucket: str = "", pcode: str = ""):
+    return ops.aging_report(stage=stage, bucket=bucket, pcode=pcode)
+
+
+@router.get("/ops/printing-jo")
+def ops_printing_jo(
+    from_date: str = "",
+    to_date: str = "",
+    processor: str = "",
+    grey_code: str = "",
+    pcode: str = "",
+    status: str = "",
+    jwo_number: str = "",
+):
+    if (jwo_number or "").strip():
+        return ops.printing_jo_detail(jwo_number)
+    return ops.printing_jo_report(
+        from_date=_d(from_date, "from_date"),
+        to_date=_d(to_date, "to_date"),
+        processor=processor,
+        grey_code=grey_code,
+        pcode=pcode,
+        status=status,
+    )
+
+
+@router.get("/ops/grey-issue")
+def ops_grey_issue(
+    from_date: str = "",
+    to_date: str = "",
+    so_number: str = "",
+    grey_code: str = "",
+    pcode: str = "",
+    processor: str = "",
+    jo_created: str = "",
+    availability: str = "",
+    pending_kind: str = "",
+    view: str = "summary",
+):
+    data = ops.grey_issue_pending(
+        from_date=_d(from_date, "from_date"),
+        to_date=_d(to_date, "to_date"),
+        so_number=so_number,
+        grey_code=grey_code,
+        pcode=pcode,
+        processor=processor,
+        jo_created=jo_created,
+        availability=availability,
+        pending_kind=pending_kind,
+    )
+    if (view or "summary") == "detail":
+        return data
+    return {"summary": data["summary"], "totals": data["totals"], "note": data["note"], "rows": data["rows"]}
+
+
+@router.get("/ops/processors")
+def ops_processors(processor: str = "", grey_code: str = "", pcode: str = "", detail: int = 0):
+    if detail and processor.strip():
+        return ops.processor_detail(processor)
+    return ops.processor_report(processor=processor, grey_code=grey_code, pcode=pcode)
+
+
+@router.get("/ops/export")
+def ops_export(
+    report: str,
+    format: str = "xlsx",
+    from_date: str = "",
+    to_date: str = "",
+    pcode: str = "",
+    processor: str = "",
+    grey_code: str = "",
+    status: str = "",
+    so_number: str = "",
+    jo_created: str = "",
+    availability: str = "",
+    pending_kind: str = "",
+    stage: str = "unchecked",
+    bucket: str = "",
+    view: str = "summary",
+):
+    fmt = (format or "xlsx").strip().lower()
+    if fmt not in ("csv", "xlsx"):
+        raise HTTPException(status_code=400, detail="format must be csv or xlsx")
+    key = (report or "").strip().lower()
+    if key == "checking":
+        data = ops.checking_report(
+            from_date=_d(from_date, "from_date"), to_date=_d(to_date, "to_date"), pcode=pcode, view=view or "date",
+        )
+        rows = data["rows"]
+    elif key == "aging":
+        data = ops.aging_report(stage=stage, bucket=bucket, pcode=pcode)
+        rows = data["lines"]
+    elif key == "printing":
+        data = ops.printing_jo_report(
+            from_date=_d(from_date, "from_date"), to_date=_d(to_date, "to_date"),
+            processor=processor, grey_code=grey_code, pcode=pcode, status=status,
+        )
+        rows = data["rows"]
+    elif key == "grey-issue":
+        data = ops.grey_issue_pending(
+            from_date=_d(from_date, "from_date"), to_date=_d(to_date, "to_date"),
+            so_number=so_number, grey_code=grey_code, pcode=pcode, processor=processor,
+            jo_created=jo_created, availability=availability, pending_kind=pending_kind,
+        )
+        rows = data["rows"] if view == "detail" else data["summary"]
+    elif key == "processors":
+        data = ops.processor_report(processor=processor, grey_code=grey_code, pcode=pcode)
+        rows = data["lines"] if view == "detail" else data["rows"]
+    else:
+        raise HTTPException(status_code=400, detail="Unknown report")
+    return _file(fmt, rows, key)
