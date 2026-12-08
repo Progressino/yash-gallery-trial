@@ -1,8 +1,9 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import api from '../api/client'
+import FabricRejectionDesk from './FabricRejectionDesk'
 
-type Tab = 'summary' | 'checking' | 'aging' | 'printing' | 'grey' | 'processors'
+type Tab = 'summary' | 'checking' | 'aging' | 'printing' | 'grey' | 'processors' | 'rejections'
 
 const TABS: { id: Tab; label: string }[] = [
   { id: 'summary', label: 'Overview' },
@@ -11,6 +12,7 @@ const TABS: { id: Tab; label: string }[] = [
   { id: 'printing', label: 'Printing Job Orders' },
   { id: 'grey', label: 'Grey Issue Pending' },
   { id: 'processors', label: 'Processors' },
+  { id: 'rejections', label: 'Rejections' },
 ]
 
 function n(v: unknown) {
@@ -156,7 +158,7 @@ export default function FabricOpsReports() {
             {t.label}
           </button>
         ))}
-        {tab !== 'summary' && (
+        {tab !== 'summary' && tab !== 'rejections' && (
           <button type="button" disabled={exporting} onClick={exportReport}
             className="text-xs ml-auto border rounded-lg px-3 py-1.5 bg-white disabled:opacity-50">
             {exporting ? 'Exporting…' : 'Excel'}
@@ -164,7 +166,7 @@ export default function FabricOpsReports() {
         )}
       </div>
 
-      {tab !== 'summary' && (
+      {tab !== 'summary' && tab !== 'rejections' && (
         <div className="flex flex-wrap gap-2 text-xs">
           <input type="date" value={from} onChange={e => setFrom(e.target.value)} className="border rounded px-2 py-1" />
           <input type="date" value={to} onChange={e => setTo(e.target.value)} className="border rounded px-2 py-1" />
@@ -385,6 +387,8 @@ export default function FabricOpsReports() {
           )}
         </div>
       )}
+
+      {tab === 'rejections' && <FabricRejectionDesk />}
 
       {tab === 'processors' && (
         <div className="rounded-xl border bg-white">

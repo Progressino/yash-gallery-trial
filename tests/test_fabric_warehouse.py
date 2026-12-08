@@ -101,10 +101,12 @@ def test_grn_and_qc_ledger_rows():
     types = [r["txn_type"] for r in _rows(pcode="P100")]
     assert types == [fw.T_GRN, fw.T_QC_PASS, fw.T_QC_REJECT]
     res = fw.build_ledger(pcode="P100", warehouse="all")
-    # GRN +100 unchecked; pass is a transfer (0); reject -10 => net 90 physical
+    # GRN +100. Pass and reject are transfers: reject stays on hand, so closing is 100.
     assert res["total_in"] == 100.0
-    assert res["total_out"] == 10.0
-    assert res["rows"][-1]["balance"] == 90.0
+    assert res["total_out"] == 0.0
+    assert res["rows"][-1]["balance"] == 100.0
+    reject = res["rows"][-1]
+    assert reject["is_transfer"] and reject["qty"] == 10.0
     chk = fw.build_ledger(pcode="P100", warehouse="checked")
     assert [r["txn_type"] for r in chk["rows"]] == [fw.T_QC_PASS]
     assert chk["rows"][0]["in_qty"] == 90.0 and chk["rows"][0]["balance"] == 90.0
@@ -146,8 +148,8 @@ def test_reservation_is_allocation_only_not_out():
     assert r["physical_move"] is False
     assert r["out_qty"] == 0 and r["in_qty"] == 0
     assert r["alloc_qty"] == 20.0
-    # physical running balance unchanged by reservation
-    assert rows[-1]["balance"] == 90.0
+    # physical running balance unchanged by reservation; the 10 m reject is still on hand
+    assert rows[-1]["balance"] == 100.0
     # direction=out never includes reservations
     assert not [x for x in _rows(pcode="P100", direction="out") if not x["physical_move"]]
     # alloc filter shows only reservation
@@ -155,9 +157,10 @@ def test_reservation_is_allocation_only_not_out():
     d = fw.dashboard(from_date="2026-01-01", to_date="2026-12-31", pcode="P100")
     assert d["so_allocated"] == 20.0
     assert d["free"] == 70.0
-    assert d["out_qty"] == 10.0  # only the QC reject; reservation not OUT
+    assert d["out_qty"] == 0.0  # QC reject is held, not an OUT; reservation is not an OUT
     st = fw.stock_by_pcode("P100")[0]
-    assert st["physical"] == 90.0 and st["free"] == 70.0 and st["so_allocated"] == 20.0
+    assert st["physical"] == 100.0 and st["rejected"] == 10.0
+    assert st["free"] == 70.0 and st["so_allocated"] == 20.0
 
 
 def test_opening_conversion_and_adjustment(monkeypatch):
@@ -254,9 +257,10 @@ def test_recon_diff_flags_unposted_min():
     _receive_and_qc()
     _seed_min(qty=5)
     d = fw.dashboard(from_date="2026-01-01", to_date="2026-12-31", pcode="P100")
-    # Purchase MIN is OUT in ledger but not applied to printed_fabric_checked_stock
-    assert d["ledger_closing_all_time"] == 85.0
-    assert d["physical_now"] == 90.0
+    # Purchase MIN is OUT in the ledger but not applied to checked stock.
+    # The 10 m QC reject stays on hand, so the gap is only the unposted MIN.
+    assert d["ledger_closing_all_time"] == 95.0
+    assert d["physical_now"] == 100.0
     assert d["recon_diff"] == 5.0
 
 

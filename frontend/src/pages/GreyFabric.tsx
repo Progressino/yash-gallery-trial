@@ -254,7 +254,7 @@ export default function GreyFabric() {
 
   // Printed Fabric states
   const [pfSubTab, setPfSubTab] = useState<'unchecked' | 'checked' | 'ready-to-cut'>('unchecked')
-  const [pfQCForm, setPFQCForm] = useState({ fabric_code: '', fabric_name: '', jwo_ref: '', passed_qty: 0, failed_qty: 0, qc_by: '', qc_date: '' })
+  const [pfQCForm, setPFQCForm] = useState({ fabric_code: '', fabric_name: '', jwo_ref: '', passed_qty: 0, reprocess_qty: 0, permanent_qty: 0, reason: '', defect: '', vendor: '', image_note: '', qc_by: '', qc_date: '' })
   const [showPFQCForm, setShowPFQCForm] = useState(false)
   const [pfQCTarget, setPFQCTarget] = useState<any>(null)
   const [showPFReserveForm, setShowPFReserveForm] = useState(false)
@@ -1981,7 +1981,7 @@ export default function GreyFabric() {
                       <td className="px-4 py-2">
                         <button onClick={() => {
                           setPFQCTarget(u)
-                          setPFQCForm({ fabric_code: u.fabric_code, fabric_name: u.fabric_name || '', jwo_ref: u.jwo_ref || '', passed_qty: u.qty, failed_qty: 0, qc_by: '', qc_date: '' })
+                          setPFQCForm({ fabric_code: u.fabric_code, fabric_name: u.fabric_name || '', jwo_ref: u.jwo_ref || '', passed_qty: u.qty, reprocess_qty: 0, permanent_qty: 0, reason: '', defect: '', vendor: u.printer || '', image_note: '', qc_by: '', qc_date: '' })
                           setShowPFQCForm(true)
                         }} className="text-xs px-3 py-1 bg-blue-600 text-white rounded-lg hover:bg-blue-700">✅ QC Check</button>
                       </td>
@@ -2561,7 +2561,7 @@ export default function GreyFabric() {
           {/* Printed Fabric QC Modal */}
           {showPFQCForm && pfQCTarget && (
             <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-              <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4">
+              <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg p-6 space-y-4 max-h-[90vh] overflow-y-auto">
                 <div className="flex justify-between items-center">
                   <div>
                     <h3 className="font-semibold text-gray-700">✅ Printed Fabric QC</h3>
@@ -2574,32 +2574,42 @@ export default function GreyFabric() {
                     <input value={pfQCForm.fabric_code} readOnly className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm mt-1 bg-gray-50 font-mono" /></div>
                   <div><label className="text-xs text-gray-500">Total Received</label>
                     <input value={pfQCTarget.qty + ' m'} readOnly className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm mt-1 bg-gray-50" /></div>
-                  <div><label className="text-xs text-gray-500">Passed Qty (MTR) ✅</label>
+                  <div><label className="text-xs text-gray-500">Approved (MTR)</label>
                     <input type="number" value={pfQCForm.passed_qty} onChange={e => setPFQCForm(f => ({ ...f, passed_qty: +e.target.value }))} className="w-full border border-green-300 rounded px-2 py-1.5 text-sm mt-1 bg-green-50 font-semibold" /></div>
-                  <div><label className="text-xs text-gray-500">Failed Qty (MTR) ❌</label>
-                    <input type="number" value={pfQCForm.failed_qty} onChange={e => setPFQCForm(f => ({ ...f, failed_qty: +e.target.value }))} className="w-full border border-red-300 rounded px-2 py-1.5 text-sm mt-1 bg-red-50" /></div>
+                  <div><label className="text-xs text-gray-500">Rejected — reprocessing (MTR)</label>
+                    <input type="number" value={pfQCForm.reprocess_qty} onChange={e => setPFQCForm(f => ({ ...f, reprocess_qty: +e.target.value }))} className="w-full border border-amber-300 rounded px-2 py-1.5 text-sm mt-1 bg-amber-50" /></div>
+                  <div><label className="text-xs text-gray-500">Rejected — permanent (MTR)</label>
+                    <input type="number" value={pfQCForm.permanent_qty} onChange={e => setPFQCForm(f => ({ ...f, permanent_qty: +e.target.value }))} className="w-full border border-red-300 rounded px-2 py-1.5 text-sm mt-1 bg-red-50" /></div>
+                  <div><label className="text-xs text-gray-500">Vendor</label>
+                    <input value={pfQCForm.vendor} onChange={e => setPFQCForm(f => ({ ...f, vendor: e.target.value }))} className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm mt-1" /></div>
+                  <div className="col-span-2"><label className="text-xs text-gray-500">Rejection reason</label>
+                    <input value={pfQCForm.reason} onChange={e => setPFQCForm(f => ({ ...f, reason: e.target.value }))} className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm mt-1" /></div>
+                  <div className="col-span-2"><label className="text-xs text-gray-500">Defect details</label>
+                    <input value={pfQCForm.defect} onChange={e => setPFQCForm(f => ({ ...f, defect: e.target.value }))} className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm mt-1" /></div>
+                  <div className="col-span-2"><label className="text-xs text-gray-500">Image note</label>
+                    <input value={pfQCForm.image_note} onChange={e => setPFQCForm(f => ({ ...f, image_note: e.target.value }))} placeholder="Photo reference, if any" className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm mt-1" /></div>
                   <div><label className="text-xs text-gray-500">QC By</label>
                     <input value={pfQCForm.qc_by} onChange={e => setPFQCForm(f => ({ ...f, qc_by: e.target.value }))} className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm mt-1" /></div>
                   <div><label className="text-xs text-gray-500">QC Date</label>
                     <input type="date" value={pfQCForm.qc_date} onChange={e => setPFQCForm(f => ({ ...f, qc_date: e.target.value }))} className="w-full border border-gray-200 rounded px-2 py-1.5 text-sm mt-1" /></div>
                 </div>
-                {pfQCForm.passed_qty + pfQCForm.failed_qty > 0 && (
+                {pfQCForm.passed_qty + pfQCForm.reprocess_qty + pfQCForm.permanent_qty > 0 && (
                   <div className={`text-xs px-3 py-2 rounded-lg ${
-                    pfQCForm.passed_qty + pfQCForm.failed_qty > pfQCTarget.qty + 0.01
+                    pfQCForm.passed_qty + pfQCForm.reprocess_qty + pfQCForm.permanent_qty > pfQCTarget.qty + 0.01
                       ? 'bg-red-50 text-red-700'
                       : 'bg-amber-50 text-amber-700'
                   }`}>
-                    Pending in Unchecked: <b>{pfQCTarget.qty} m</b> · This QC: <b>{pfQCForm.passed_qty + pfQCForm.failed_qty} m</b>
-                    {pfQCForm.passed_qty + pfQCForm.failed_qty <= pfQCTarget.qty + 0.01 && (
-                      <> · After submit: <b>{Math.max(0, pfQCTarget.qty - pfQCForm.passed_qty - pfQCForm.failed_qty).toFixed(1)} m</b> stays in Unchecked</>
+                    Pending in Unchecked: <b>{pfQCTarget.qty} m</b> · This QC: <b>{pfQCForm.passed_qty + pfQCForm.reprocess_qty + pfQCForm.permanent_qty} m</b>
+                    {pfQCForm.passed_qty + pfQCForm.reprocess_qty + pfQCForm.permanent_qty <= pfQCTarget.qty + 0.01 && (
+                      <> · After submit: <b>{Math.max(0, pfQCTarget.qty - pfQCForm.passed_qty - pfQCForm.reprocess_qty - pfQCForm.permanent_qty).toFixed(1)} m</b> stays in Unchecked</>
                     )}
-                    {pfQCForm.passed_qty + pfQCForm.failed_qty > pfQCTarget.qty + 0.01 && (
+                    {pfQCForm.passed_qty + pfQCForm.reprocess_qty + pfQCForm.permanent_qty > pfQCTarget.qty + 0.01 && (
                       <> · Cannot exceed pending qty</>
                     )}
                   </div>
                 )}
                 <div className="bg-blue-50 rounded-lg p-3 text-xs text-blue-700">
-                  ✅ Passed qty → <b>Checked Stock</b> → Reserve for SO → ✂️ Create JO
+                  Approved qty goes to Checked / Free stock. Rejected qty stays in the warehouse as Rejected stock until a challan is dispatched. Reprocessing and vendor return are in Fabric Warehouse → Reports → Rejections.
                 </div>
                 <div className="flex gap-2">
                   <button onClick={() => printedFabricQCMut.mutate(pfQCForm)} disabled={printedFabricQCMut.isPending} className="flex-1 py-2 bg-[#002B5B] text-white rounded-lg text-sm font-medium disabled:opacity-50">

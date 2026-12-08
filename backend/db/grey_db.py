@@ -302,6 +302,8 @@ def init_db():
     )
 
     _repair_printed_fabric_partial_qc_rows(conn)
+    from ..services.fabric_rejection import ensure_tables
+    ensure_tables(conn)
     conn.executescript(
         """
         CREATE INDEX IF NOT EXISTS idx_grey_tracker_status ON grey_tracker(status);
@@ -1418,7 +1420,15 @@ def do_printed_fabric_qc(data: dict) -> dict:
     fabric_code = (data.get("fabric_code") or "").strip()
     jwo_ref = (data.get("jwo_ref") or "").strip()
     passed = float(data.get("passed_qty", 0) or 0)
+    reprocess = float(data.get("reprocess_qty", 0) or 0)
+    permanent = float(data.get("permanent_qty", 0) or 0)
     failed = float(data.get("failed_qty", 0) or 0)
+    if reprocess + permanent > 0.001:
+        failed = reprocess + permanent
+    else:
+        # Older screens send one failed qty. That stays in rejected stock for reprocessing.
+        reprocess = failed
+        permanent = 0.0
     processed = passed + failed
     if not fabric_code or not jwo_ref:
         raise ValueError("Fabric code and JWO reference are required")
@@ -1429,7 +1439,7 @@ def do_printed_fabric_qc(data: dict) -> dict:
     _repair_printed_fabric_partial_qc_rows(conn)
 
     rows = conn.execute(
-        """SELECT id, qty FROM printed_fabric_stock
+        """SELECT id, qty, grn_ref, printer, fabric_name FROM printed_fabric_stock
            WHERE fabric_code = ? AND jwo_ref = ? AND status = 'Unchecked' AND COALESCE(qty, 0) > 0.001
            ORDER BY id ASC""",
         (fabric_code, jwo_ref),
@@ -1483,6 +1493,28 @@ def do_printed_fabric_qc(data: dict) -> dict:
                 passed,
             ),
         )
+    qc_id = None
+    if reprocess + permanent > 0.001:
+        from ..services.fabric_rejection import record_qc_hold
+        first = rows[0]
+        held = record_qc_hold(
+            conn,
+            fabric_code=fabric_code,
+            fabric_name=data.get("fabric_name") or first["fabric_name"] or "",
+            qc_date=qc_date,
+            qc_by=qc_by,
+            passed_qty=passed,
+            reprocess_qty=reprocess,
+            permanent_qty=permanent,
+            reason=data.get("reason") or "",
+            defect=data.get("defect") or "",
+            vendor=data.get("vendor") or first["printer"] or "",
+            jwo_ref=jwo_ref,
+            grn_ref=data.get("grn_ref") or first["grn_ref"] or "",
+            image_note=data.get("image_note") or "",
+            source_stock_id=int(first["id"]),
+        )
+        qc_id = held.get("qc_id")
     conn.commit()
     pending_after = conn.execute(
         """SELECT COALESCE(SUM(qty), 0) FROM printed_fabric_stock
@@ -1495,6 +1527,9 @@ def do_printed_fabric_qc(data: dict) -> dict:
         "processed_qty": processed,
         "passed_qty": passed,
         "failed_qty": failed,
+        "reprocess_qty": reprocess,
+        "permanent_qty": permanent,
+        "qc_id": qc_id,
         "pending_qty": float(pending_after or 0),
     }
 

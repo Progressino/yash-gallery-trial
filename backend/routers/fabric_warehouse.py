@@ -9,9 +9,11 @@ import re
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, Response
+from pydantic import BaseModel
 
 from ..services import fabric_ops_reports as ops
+from ..services import fabric_rejection as rej
 from ..services import fabric_warehouse as fw
 
 router = APIRouter()
@@ -296,6 +298,147 @@ def ops_export(
     elif key == "processors":
         data = ops.processor_report(processor=processor, grey_code=grey_code, pcode=pcode)
         rows = data["lines"] if view == "detail" else data["rows"]
+    elif key == "rejections":
+        data = rej.rejection_report(
+            from_date=_d(from_date, "from_date"), to_date=_d(to_date, "to_date"),
+            pcode=pcode, vendor=processor, grn=grey_code, jwo=so_number,
+        )
+        section = (view or "qc").strip().lower()
+        rows = data.get(section) or data["qc"]
+        if isinstance(rows, dict):
+            rows = [rows]
     else:
         raise HTTPException(status_code=400, detail="Unknown report")
     return _file(fmt, rows, key)
+
+
+class ReprocessIn(BaseModel):
+    qc_id: int
+    qty: float
+    expected_date: str = ""
+    vendor: str = ""
+
+
+class QtyDocIn(BaseModel):
+    doc_no: str
+    qty: float
+    doc_date: str = ""
+
+
+class ReturnIn(BaseModel):
+    qc_id: int
+    qty: float
+    remarks: str = ""
+
+
+class DebitIn(BaseModel):
+    qc_id: int | None = None
+    return_id: int | None = None
+    debit_date: str = ""
+    jwo_ref: str = ""
+    grn_ref: str = ""
+    vendor: str = ""
+    fabric_code: str = ""
+    rejected_qty: float = 0
+    grey_qty: float = 0
+    grey_rate: float = 0
+    grey_value: float | None = None
+    process_charges: float = 0
+    transport_charges: float = 0
+    other_charges: float = 0
+    remarks: str = ""
+
+
+def _value_error(exc: ValueError) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/ops/rejections")
+def ops_rejections(
+    from_date: str = "",
+    to_date: str = "",
+    pcode: str = "",
+    vendor: str = "",
+    grn: str = "",
+    jwo: str = "",
+):
+    return rej.rejection_report(
+        from_date=_d(from_date, "from_date"),
+        to_date=_d(to_date, "to_date"),
+        pcode=pcode,
+        vendor=vendor,
+        grn=grn,
+        jwo=jwo,
+    )
+
+
+@router.post("/ops/rejections/reprocess")
+def ops_create_reprocess(body: ReprocessIn):
+    try:
+        return rej.create_reprocess(body.qc_id, body.qty, expected_date=body.expected_date, vendor=body.vendor)
+    except ValueError as exc:
+        raise _value_error(exc) from exc
+
+
+@router.post("/ops/rejections/reprocess/dispatch")
+def ops_dispatch_reprocess(body: QtyDocIn):
+    try:
+        return rej.dispatch_reprocess(body.doc_no, body.qty, doc_date=body.doc_date)
+    except ValueError as exc:
+        raise _value_error(exc) from exc
+
+
+@router.post("/ops/rejections/reprocess/receive")
+def ops_receive_reprocess(body: QtyDocIn):
+    try:
+        return rej.receive_reprocess(body.doc_no, body.qty, doc_date=body.doc_date)
+    except ValueError as exc:
+        raise _value_error(exc) from exc
+
+
+@router.post("/ops/rejections/return")
+def ops_create_return(body: ReturnIn):
+    try:
+        return rej.create_vendor_return(body.qc_id, body.qty, remarks=body.remarks)
+    except ValueError as exc:
+        raise _value_error(exc) from exc
+
+
+@router.post("/ops/rejections/return/dispatch")
+def ops_dispatch_return(body: QtyDocIn):
+    try:
+        return rej.dispatch_vendor_return(body.doc_no, body.qty, doc_date=body.doc_date)
+    except ValueError as exc:
+        raise _value_error(exc) from exc
+
+
+@router.post("/ops/rejections/debit")
+def ops_create_debit(body: DebitIn):
+    try:
+        return rej.create_debit_note(body.model_dump())
+    except ValueError as exc:
+        raise _value_error(exc) from exc
+
+
+@router.post("/ops/rejections/debit/{debit_no}/approve")
+def ops_approve_debit(debit_no: str, approved_by: str = ""):
+    try:
+        return rej.approve_debit_note(debit_no, approved_by)
+    except ValueError as exc:
+        raise _value_error(exc) from exc
+
+
+@router.get("/ops/rejections/challan/{doc_no}", response_class=HTMLResponse)
+def ops_challan(doc_no: str):
+    try:
+        return rej.challan_html(doc_no)
+    except ValueError as exc:
+        raise _value_error(exc) from exc
+
+
+@router.get("/ops/rejections/debit/{debit_no}/print", response_class=HTMLResponse)
+def ops_debit_print(debit_no: str):
+    try:
+        return rej.debit_html(debit_no)
+    except ValueError as exc:
+        raise _value_error(exc) from exc

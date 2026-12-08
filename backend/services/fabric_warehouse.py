@@ -4,7 +4,7 @@ This module is a *view* over records that already exist; it never posts stock an
 has no parallel stock engine:
 
     GRN receipt (JWO)          grey.db   printed_fabric_stock           -> IN  Unchecked
-    Printed QC pass / reject   grey.db   printed_fabric_stock           -> Unchecked -> Checked / OUT
+    Printed QC pass / reject   grey.db   printed_fabric_stock           -> Unchecked -> Checked / Rejected (still on hand)
     Opening / conversions      items.db  item_stock_adjustments         -> IN  Opening pool
                                grey.db   printed_fabric_opening_conversions -> Opening -> Checked
     Purchase MIN (confirmed)   purchase.db material_issue_notes/min_lines -> OUT Checked
@@ -61,6 +61,7 @@ T_MIN = "Purchase MIN Issue"
 T_JO_ISSUE = "JO Fabric Issue"
 T_JO_RETURN = "JO Fabric Return"
 T_ADJ = "Adjustment"
+T_REJECT_DISPATCH = "Rejected Dispatch"
 T_RESERVE_SO = "SO Allocation"
 T_RESERVE_ADV = "Advance Reservation"
 T_RELEASE = "Reservation Released"
@@ -68,7 +69,7 @@ T_CONSUME = "Reservation Consumed (Cutting)"
 
 ALL_TXN_TYPES = [
     T_GRN, T_QC_PASS, T_QC_REJECT, T_OPENING, T_OPENING_CONV, T_MIN,
-    T_JO_ISSUE, T_JO_RETURN, T_ADJ, T_RESERVE_SO, T_RESERVE_ADV, T_RELEASE, T_CONSUME,
+    T_JO_ISSUE, T_JO_RETURN, T_ADJ, T_REJECT_DISPATCH, T_RESERVE_SO, T_RESERVE_ADV, T_RELEASE, T_CONSUME,
 ]
 
 
@@ -208,6 +209,7 @@ def _event(
     checked: float = 0.0,
     unchecked: float = 0.0,
     opening: float = 0.0,
+    rejected: float = 0.0,
     so_alloc: float = 0.0,
     adv_alloc: float = 0.0,
     physical_move: bool = True,
@@ -232,6 +234,7 @@ def _event(
         "checked_delta": round(checked, 3),
         "unchecked_delta": round(unchecked, 3),
         "opening_delta": round(opening, 3),
+        "rejected_delta": round(rejected, 3),
         "so_alloc_delta": round(so_alloc, 3),
         "adv_alloc_delta": round(adv_alloc, 3),
         "physical_move": bool(physical_move),
@@ -290,11 +293,13 @@ def _collect_grn_and_qc(grey: Optional[sqlite3.Connection]) -> List[Dict[str, An
                 source="printed_fabric_stock",
             ))
         if failed > _EPS:
+            # Rejection stays on hand (Unchecked → Rejected). It is not a physical OUT.
             out.append(_event(
                 day=qc_day, ts=qc_ts, pcode=code, name=name,
                 txn_type=T_QC_REJECT, ref_type="QC", ref_no=grn_ref or jwo,
-                from_wh="Unchecked", to_wh="Rejected / Return", qty=failed,
-                unchecked=-failed, jo_ref=jwo, user=qc_by,
+                from_wh="Unchecked", to_wh="Rejected (in house)", qty=failed,
+                unchecked=-failed, rejected=failed, jo_ref=jwo, user=qc_by,
+                remarks="Held in rejected stock until dispatch",
                 source="printed_fabric_stock",
             ))
     return out
@@ -310,6 +315,11 @@ def _collect_opening(grey: Optional[sqlite3.Connection]) -> List[Dict[str, Any]]
            ORDER BY a.entry_date, a.id"""
     )
     for a in adj_rows:
+        reason = str(a["reason"] or "")
+        # Dispatch and reprocess receipt are posted from the rejection tables.
+        # Counting the Item Master row as well would move the metres twice.
+        if reason.startswith(("Rejected fabric", "Permanent rejection", "Reprocessed fabric")):
+            continue
         code = _norm(a["item_code"])
         kind = _opening_reason(a["reason"], a["reference_no"])
         if kind is None or not code:
@@ -532,6 +542,29 @@ def _collect_grey(grey: Optional[sqlite3.Connection]) -> List[Dict[str, Any]]:
     return out
 
 
+def _collect_rejection_dispatch(grey: Optional[sqlite3.Connection]) -> List[Dict[str, Any]]:
+    """Confirmed dispatch is the physical OUT. QC itself is only a transfer."""
+    out: List[Dict[str, Any]] = []
+    for r in _rows(
+        grey,
+        """SELECT * FROM fabric_rejection_moves
+           WHERE move_type IN ('reprocess_dispatch', 'return_dispatch')
+           ORDER BY id""",
+    ):
+        qty = _f(r["qty"])
+        code = _norm(r["fabric_code"])
+        if not code or qty <= _EPS:
+            continue
+        out.append(_event(
+            day=r["doc_date"], ts=r["created_at"] or r["doc_date"], pcode=code,
+            txn_type=T_REJECT_DISPATCH, ref_type="QC", ref_no=r["doc_no"] or "",
+            from_wh="Rejected (in house)", to_wh=r["vendor"] or "Vendor", qty=qty,
+            rejected=-qty, user="", remarks=r["remarks"] or r["move_type"],
+            source="fabric_rejection_moves",
+        ))
+    return out
+
+
 def _fabric_universe(grey: Optional[sqlite3.Connection], prod: Optional[sqlite3.Connection]) -> set:
     """P-Codes = every code seen in a printed/grey fabric table / cutting issue / opening adjustment."""
     codes: set = set()
@@ -582,6 +615,7 @@ def collect_events() -> List[Dict[str, Any]]:
         universe_u = {str(c).upper() for c in universe}
         events: List[Dict[str, Any]] = []
         events += _collect_grn_and_qc(grey)
+        events += _collect_rejection_dispatch(grey)
         events += _collect_grey(grey)
         events += _collect_opening(grey)
         events += _collect_min(pur, universe)
@@ -619,11 +653,12 @@ def collect_events() -> List[Dict[str, Any]]:
 def scope_delta(e: Dict[str, Any], warehouse: str) -> float:
     """Physical quantity effect of one event within a warehouse scope."""
     c, u, o = e["checked_delta"], e["unchecked_delta"], e["opening_delta"]
+    rej = float(e.get("rejected_delta") or 0)
     if warehouse == "checked":
         return c
     if warehouse == "unchecked":
         return u
-    return c + u + o
+    return c + u + o + rej
 
 
 def _in_scope(e: Dict[str, Any], warehouse: str, direction: str) -> bool:
@@ -872,6 +907,27 @@ def _code_matches_filter(fc: str, name: str, *, exact_code: str, needle: str) ->
     return needle in blob
 
 
+def _rejected_inhouse() -> Dict[str, float]:
+    """In-house rejected metres by fabric code. Missing table → empty."""
+    grey = _open(_grey_path())
+    out: Dict[str, float] = {}
+    try:
+        for r in _rows(
+            grey,
+            """SELECT UPPER(TRIM(fabric_code)) AS uk, SUM(inhouse_qty) AS q
+               FROM fabric_rejected_balance
+               WHERE COALESCE(inhouse_qty,0) > 0.001
+               GROUP BY UPPER(TRIM(fabric_code))""",
+        ):
+            out[str(r["uk"] or "").upper()] = round(_f(r["q"]), 3)
+    except Exception:
+        return {}
+    finally:
+        if grey is not None:
+            grey.close()
+    return out
+
+
 def stock_by_pcode(
     pcode: str = "", q: str = "", stock_category: str = DEFAULT_STOCK_CATEGORY,
     *,
@@ -921,19 +977,25 @@ def stock_by_pcode(
         unch = float(unch_info.get("qty") or 0) if isinstance(unch_info, dict) else float(unch_info or 0)
         # total_stock already = checked free + reserved + opening; do not add opening again.
         checked_physical = round(_f(v["total_stock"]), 3)
+        rejected = _rejected_inhouse().get(uk, 0.0)
+        loc = "Checked" if checked_physical > _EPS and unch <= _EPS else (
+            "Checked + Unchecked" if checked_physical > _EPS and unch > _EPS
+            else ("Unchecked" if unch > _EPS else ("Zero" if include_zero else "—"))
+        )
+        if rejected > _EPS:
+            loc = (loc + " + Rejected") if loc not in ("Zero", "—") else "Rejected"
         out.append({
             "pcode": fc,
             "name": v.get("fabric_name") or "",
-            "physical": round(checked_physical + unch, 3),
+            "physical": round(checked_physical + unch + rejected, 3),
             "checked": checked_physical,
             "unchecked": unch,
+            "rejected": rejected,
             "so_allocated": round(_f(v["so_allocated"]), 3),
             "advance_reserved": round(_f(v["advance_reserved"]), 3),
             "free": round(_f(v["free_available"]), 3),
             "opening_pool": round(_f(v.get("opening_free")), 3),
-            "location": "Checked" if checked_physical > _EPS and unch <= _EPS
-            else ("Checked + Unchecked" if checked_physical > _EPS and unch > _EPS
-                  else ("Unchecked" if unch > _EPS else ("Zero" if include_zero else "—"))),
+            "location": loc,
         })
     for uk, unch_info in unchecked.items():
         if uk in seen:

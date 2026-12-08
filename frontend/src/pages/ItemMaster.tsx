@@ -2892,7 +2892,7 @@ export default function ItemMaster() {
 
 interface StockTxn {
   date: string
-  direction: 'IN' | 'OUT'
+  direction: 'IN' | 'OUT' | 'TRANSFER'
   txn_type: string
   doc_number: string
   doc_ref?: string
@@ -3118,8 +3118,10 @@ function StockLedgerView({
                   </td>
                   <td style={{padding:'8px 10px'}}>
                     <span style={{padding:'2px 6px',borderRadius:'4px',fontSize:'10px',fontWeight:'700',
-                      background:t.direction==='IN'?'#dcfce7':'#fee2e2',
-                      color:t.direction==='IN'?'#16a34a':'#dc2626',marginRight:'6px'}}>{t.direction}</span>
+                      background:t.direction==='IN'?'#dcfce7':t.direction==='TRANSFER'?'#fef3c7':'#fee2e2',
+                      color:t.direction==='IN'?'#16a34a':t.direction==='TRANSFER'?'#b45309':'#dc2626',marginRight:'6px'}}>
+                      {t.direction==='TRANSFER'?'HELD':t.direction}
+                    </span>
                     {t.txn_type}
                   </td>
                   <td style={{padding:'8px 10px',fontWeight:'600',color:'#1d4ed8',whiteSpace:'nowrap'}}>

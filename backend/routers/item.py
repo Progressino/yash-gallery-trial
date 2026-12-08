@@ -930,12 +930,51 @@ def get_item_tracking(
             'so_ref': label,
         })
 
+    try:
+        from ..db import grey_db
+        if os.path.exists(grey_db._DB):
+            gc = sqlite3.connect(grey_db._DB)
+            gc.row_factory = sqlite3.Row
+            qc_filter, qc_bind = _date_clause("qc_date", frm, to)
+            for r in gc.execute(
+                """SELECT qc_date, fabric_code, fabric_name, reprocess_qty, permanent_qty,
+                          vendor, jwo_ref, grn_ref, reason
+                   FROM fabric_qc_records
+                   WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?))
+                     AND (COALESCE(reprocess_qty,0)+COALESCE(permanent_qty,0)) > 0.05"""
+                + qc_filter,
+                [item_code_str, *qc_bind],
+            ).fetchall():
+                qty = float(r["reprocess_qty"] or 0) + float(r["permanent_qty"] or 0)
+                results.append({
+                    'date': r['qc_date'] or '',
+                    'direction': 'TRANSFER',
+                    'txn_type': 'QC Rejection (held)',
+                    'doc_number': r['grn_ref'] or r['jwo_ref'] or '',
+                    'doc_ref': r['jwo_ref'] or '',
+                    'party': r['vendor'] or '',
+                    'item_code': r['fabric_code'],
+                    'item_name': r['fabric_name'] or r['fabric_code'],
+                    'qty': qty,
+                    'unit': 'MTR',
+                    'rate': 0,
+                    'amount': 0,
+                    'so_ref': (
+                        f"Held in rejected stock · reprocess {float(r['reprocess_qty'] or 0)} · "
+                        f"permanent {float(r['permanent_qty'] or 0)}"
+                        + (f" · {r['reason']}" if r['reason'] else "")
+                    ),
+                })
+            gc.close()
+    except Exception:
+        pass
+
     results.sort(key=lambda x: x.get('date') or '', reverse=True)
     bal = 0.0
     for r in reversed(results):
         if r['direction'] == 'IN':
             bal += r['qty']
-        else:
+        elif r['direction'] == 'OUT':
             bal -= r['qty']
         r['balance'] = round(bal, 3)
     results.reverse()

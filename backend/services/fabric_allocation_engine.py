@@ -463,6 +463,15 @@ def _printed_opening_snapshot(conn: sqlite3.Connection, printed_code: str) -> di
         (code,),
     ).fetchone()
     tracked = (float(st[0]) + float(st[1])) if st else 0.0
+    try:
+        held = conn.execute(
+            """SELECT COALESCE(SUM(inhouse_qty),0) FROM fabric_rejected_balance
+               WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?))""",
+            (code,),
+        ).fetchone()
+        tracked += float(held[0] or 0) if held else 0.0
+    except Exception:
+        pass
     unchecked = conn.execute(
         """SELECT COALESCE(SUM(qty),0) FROM printed_fabric_stock
            WHERE UPPER(TRIM(fabric_code))=UPPER(TRIM(?)) AND status='Unchecked'""",
