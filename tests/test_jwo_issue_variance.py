@@ -110,6 +110,20 @@ def test_increase_issue_recalculates_output_and_related_min_lines():
     assert adj[0]["reason"] == "Bundle Size" and adj[0]["stock_posted"] == 0
 
 
+def test_advance_portion_does_not_increase_expected_output():
+    jid = _jwo()
+    note = get_min_by_jwo_id(jid)
+    res = v.revise_issue_qty(
+        note["id"], _lines(jid)[GREY]["id"], 500,
+        advance_qty=50, reason="Bundle Size", user_name="stores",
+    )
+    assert res["expected_output_qty"] == 500
+    g = _lines(jid)[GREY]
+    assert g["issue_qty"] == 500 and g["advance_qty"] == 50
+    jl = _jwo_line(jid)
+    assert jl["input_qty"] == 450 and jl["output_qty"] == 500
+
+
 def test_decrease_and_reset_to_bom():
     jid = _jwo()
     note = get_min_by_jwo_id(jid)

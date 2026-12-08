@@ -471,6 +471,7 @@ class IssueQtyChangeIn(BaseModel):
     issue_qty: float
     reason: Optional[str] = ''
     remarks: Optional[str] = ''
+    advance_qty: Optional[float] = None
 
 
 @router.get("/variance-reasons")
@@ -486,7 +487,8 @@ def revise_min_line(minid: int, line_id: int, body: IssueQtyChangeIn, request: R
 
     try:
         return revise_issue_qty(minid, line_id, body.issue_qty, reason=body.reason or "",
-                                remarks=body.remarks or "", user_name=_actor(request))
+                                remarks=body.remarks or "", user_name=_actor(request),
+                                advance_qty=body.advance_qty)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -500,7 +502,8 @@ def correct_min_line(minid: int, line_id: int, body: IssueQtyChangeIn, request: 
         raise HTTPException(status_code=403, detail="Only Admin / Manager can correct a confirmed Material Issue.")
     try:
         return correct_confirmed_issue(minid, line_id, body.issue_qty, reason=body.reason or "",
-                                       remarks=body.remarks or "", user_name=_actor(request))
+                                       remarks=body.remarks or "", user_name=_actor(request),
+                                       advance_qty=body.advance_qty)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

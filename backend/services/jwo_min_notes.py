@@ -33,6 +33,7 @@ def _ensure_min_schema(conn) -> None:
         "ALTER TABLE min_lines ADD COLUMN variance_remarks TEXT DEFAULT ''",
         "ALTER TABLE min_lines ADD COLUMN revised_by TEXT DEFAULT ''",
         "ALTER TABLE min_lines ADD COLUMN revised_at TEXT DEFAULT ''",
+        "ALTER TABLE min_lines ADD COLUMN advance_qty REAL DEFAULT 0",
     ):
         try:
             conn.execute(sql)

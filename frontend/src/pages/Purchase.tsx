@@ -60,6 +60,7 @@ interface MINLine {
   variance_remarks?: string
   revised_by?: string
   revised_at?: string
+  advance_qty?: number
 }
 interface IssueNote {
   id: number
@@ -503,16 +504,20 @@ function IssueQtyEditor({
   const confirmed = note.status === 'Confirmed'
   const { bomIssue, origOut } = minLineBasis(line)
   const [qty, setQty] = useState(String(line.issue_qty))
+  const [advance, setAdvance] = useState(String(line.advance_qty || 0))
   const [reason, setReason] = useState(line.variance_reason || '')
   const [remarks, setRemarks] = useState(line.variance_remarks || '')
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
   const n = Number(qty) || 0
+  const adv = Math.min(Math.max(Number(advance) || 0, 0), n)
+  const forJob = r3(n - adv)
   const canReverse = bomIssue > 0 && origOut > 0 && Boolean(line.output_material)
-  const expected = canReverse ? r3((n * origOut) / bomIssue) : null
+  const expected = canReverse ? r3((forJob * origOut) / bomIssue) : null
   const vsBom = r3(n - bomIssue)
   const vsBomPct = bomIssue ? r3((vsBom / bomIssue) * 100) : 0
   const delta = r3(n - Number(line.issue_qty || 0))
+  const advanceDelta = r3(adv - Number(line.advance_qty || 0))
   const needReason = confirmed || Math.abs(vsBom) > 0.0005
   const tolerancePct = useMinTolerance()
   const overTolerance = !confirmed && Math.abs(vsBom) > 0.0005
@@ -520,10 +525,11 @@ function IssueQtyEditor({
 
   const save = async () => {
     if (n <= 0 && !confirmed) { setErr('Issue qty must be greater than zero'); return }
-    if (Math.abs(delta) <= 0.0005) { setErr('Issue qty is unchanged'); return }
+    if (adv - n > 0.0005) { setErr('Advance grey cannot be more than the physical issue'); return }
+    if (Math.abs(delta) <= 0.0005 && Math.abs(advanceDelta) <= 0.0005) { setErr('Issue qty is unchanged'); return }
     if (needReason && !reason) { setErr('Select a reason'); return }
     if (reason === 'Other' && !remarks.trim()) { setErr('Remarks are required for Other'); return }
-    if (confirmed && !window.confirm(
+    if (confirmed && Math.abs(delta) > 0.0005 && !window.confirm(
       `Post-issue correction: ${delta > 0 ? `issue ${delta} more` : `return ${-delta}`} ${line.unit || 'MTR'} of ${line.material_code}. ` +
       'Item Master stock will be corrected and the change audited. Continue?',
     )) return
@@ -531,7 +537,7 @@ function IssueQtyEditor({
     setErr('')
     try {
       await api.post(`/purchase/min/${note.id}/lines/${line.id}/${confirmed ? 'correct' : 'revise'}`, {
-        issue_qty: n, reason: needReason ? reason : '', remarks: needReason ? remarks : '',
+        issue_qty: n, advance_qty: adv, reason: needReason ? reason : '', remarks: needReason ? remarks : '',
       })
       onDone()
     } catch (e) {
@@ -545,11 +551,22 @@ function IssueQtyEditor({
       <p className="text-[11px] font-semibold text-gray-700">
         {confirmed ? 'Issue Qty Correction (authorized — posts stock correction)' : 'Adjust Grey Issue Qty (before confirmation)'}
       </p>
+      <p className="text-[11px] text-gray-500">
+        Physical issue is what leaves the warehouse. Advance grey stays with the processor for a later job and does not increase this job&apos;s printed output. Leave advance at 0 when the extra metres are for extra printing on this job.
+      </p>
       <div className="flex flex-wrap items-end gap-3 text-xs">
-        <label className="text-gray-600">New issue qty
+        <label className="text-gray-600">Physical issue qty
           <input type="number" min={0} step="0.001" value={qty} onChange={e => setQty(e.target.value)}
             className="block w-28 border border-gray-300 rounded px-1.5 py-1 text-right font-mono mt-0.5" />
         </label>
+        <label className="text-gray-600">Of which advance grey
+          <input type="number" min={0} step="0.001" value={advance} onChange={e => setAdvance(e.target.value)}
+            className="block w-28 border border-gray-300 rounded px-1.5 py-1 text-right font-mono mt-0.5" />
+        </label>
+        <div>
+          <span className="text-gray-500 block">For this job</span>
+          <b className="font-mono">{forJob}</b>
+        </div>
         <div>
           <span className="text-gray-500 block">BOM requirement</span>
           <b className="font-mono">{bomIssue}</b>
@@ -979,6 +996,7 @@ function JWOMinPanel({ jwoId, jwoNumber }: { jwoId: number; jwoNumber: string })
               <th className="text-right py-1">BOM/unit</th>
               <th className="text-right py-1">BOM req.</th>
               <th className="text-right py-1">Issue qty</th>
+              <th className="text-right py-1">Advance</th>
               <th className="text-right py-1">Variance</th>
               <th className="text-right py-1">Expected output</th>
               <th className="text-right py-1">Unit</th>
@@ -1007,6 +1025,7 @@ function JWOMinPanel({ jwoId, jwoNumber }: { jwoId: number; jwoNumber: string })
                     <td className="py-1.5 text-right">{ln.bom_qty_per_unit ?? '—'}</td>
                     <td className="py-1.5 text-right text-gray-600">{bomIssue}</td>
                     <td className="py-1.5 text-right font-semibold">{ln.issue_qty}</td>
+                    <td className="py-1.5 text-right">{Number(ln.advance_qty || 0) > 0.0005 ? ln.advance_qty : '—'}</td>
                     <td className={`py-1.5 text-right ${diff > 0 ? 'text-orange-700' : diff < 0 ? 'text-blue-700' : 'text-gray-400'}`}>
                       {Math.abs(diff) > 0.0005 ? (
                         <>
@@ -1033,7 +1052,7 @@ function JWOMinPanel({ jwoId, jwoNumber }: { jwoId: number; jwoNumber: string })
                   </tr>
                   {open && (
                     <tr>
-                      <td colSpan={9} className="py-1">
+                      <td colSpan={10} className="py-1">
                         <IssueQtyEditor note={note} line={ln} onDone={() => {
                           setEditingLine(null)
                           void refetch()

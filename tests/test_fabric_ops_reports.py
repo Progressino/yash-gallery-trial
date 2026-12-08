@@ -180,9 +180,10 @@ def test_processor_extra_grey_is_not_pending_production():
     proc = ops.processor_report(processor="Print House")
     row = proc["rows"][0]
     assert row["grey_issued"] == 500
-    assert row["allocated_to_jobs"] == 102
-    assert row["advance_grey"] == 398
-    # Current job's pending printed is the output, not the extra grey.
+    # The extra 398 was not marked as advance, so it stays on this job.
+    assert row["allocated_to_jobs"] == 500
+    assert row["advance_grey"] == 0
+    assert row["extra_printing"] == 398
     detail = ops.processor_detail("Print House")["rows"][0]
     assert detail["printed_pending"] == 100
     assert detail["under_processing"] == 100
@@ -195,5 +196,51 @@ def test_processor_extra_grey_is_not_pending_production():
     # First SO is fully issued (102 required, 500 issued) so only the new 204 remains.
     assert len(pending["rows"]) == 1
     assert pending["rows"][0]["grey_issue_pending"] == pytest.approx(204, abs=0.01)
-    assert pending["rows"][0]["processor_advance_qty"] == 398
+    assert pending["rows"][0]["processor_advance_qty"] == 0
     assert pending["rows"][0]["purchase_requirement"] == pytest.approx(204, abs=0.01)
+
+    pc = sqlite3.connect(purchase_db._DB)
+    pc.execute(
+        """UPDATE min_lines SET advance_qty=398
+           WHERE min_id=(SELECT id FROM material_issue_notes WHERE jwo_reference=?)""",
+        (num,),
+    )
+    pc.commit()
+    pc.close()
+    marked = ops.processor_report(processor="Print House")["rows"][0]
+    assert marked["grey_issued"] == 500
+    assert marked["allocated_to_jobs"] == 102
+    assert marked["advance_grey"] == 398
+    assert marked["extra_printing"] == 0
+    held = ops.grey_issue_pending(pcode="P100")
+    assert held["rows"][0]["processor_advance_qty"] == 398
+    assert held["rows"][0]["purchase_requirement"] == pytest.approx(204, abs=0.01)
+
+
+def test_same_grey_is_counted_once_per_pcode():
+    num = purchase_db.create_jwo({
+        "processor_name": "Alif Udhyog",
+        "so_reference": "SO-0015",
+        "lines": [
+            {"input_material": "Cambric", "input_qty": 703, "output_material": "P1198", "output_qty": 682.524},
+            {"input_material": "Cambric", "input_qty": 630, "output_material": "P1199", "output_qty": 611.65},
+        ],
+    })
+    pc = sqlite3.connect(purchase_db._DB)
+    pc.execute("UPDATE material_issue_notes SET status='Confirmed' WHERE jwo_reference=?", (num,))
+    pc.execute("UPDATE min_lines SET bom_issue_qty=461.337 WHERE output_material='P1198'")
+    pc.execute("UPDATE min_lines SET bom_issue_qty=471.998 WHERE output_material='P1199'")
+    pc.commit()
+    pc.close()
+    rep = ops.processor_report(processor="Alif")
+    row = rep["rows"][0]
+    assert row["grey_issued"] == pytest.approx(1333, abs=0.01)
+    assert row["allocated_to_jobs"] == pytest.approx(1333, abs=0.01)
+    assert row["advance_grey"] == 0
+    assert row["extra_printing"] == pytest.approx(399.665, abs=0.01)
+    assert row["printed_pending"] == pytest.approx(1294.174, abs=0.01)
+    assert row["open_orders"] == 1
+    by_p = {r["pcode"]: r["grey_issued"] for r in rep["lines"]}
+    assert by_p == {"P1198": 703, "P1199": 630}
+    printed = ops.printing_jo_report(processor="Alif")
+    assert printed["totals"]["grey_issued"] == pytest.approx(1333, abs=0.01)

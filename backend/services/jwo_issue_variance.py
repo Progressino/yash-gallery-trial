@@ -214,9 +214,18 @@ def _apply_to_jwo_lines(conn, jwo_id: int, line: dict, new_issue: float, new_out
     )
 
 
+def _split_advance(new_issue: float, advance_qty: float | None, old_advance: float) -> tuple[float, float]:
+    """Physical issue stays the stock movement. Advance is the part not for this job."""
+    advance = old_advance if advance_qty is None else _r3(advance_qty)
+    if advance < -_EPS or advance > new_issue + _EPS:
+        raise ValueError("Advance grey cannot be negative or more than the physical issue qty")
+    advance = _r3(min(max(advance, 0.0), new_issue))
+    return advance, _r3(new_issue - advance)
+
+
 def revise_issue_qty(min_id: int, line_id: int, new_issue_qty: float, *, reason: str = "",
-                     remarks: str = "", user_name: str = "") -> dict[str, Any]:
-    """Before confirmation: change grey issue qty; expected output + JWO + MIN follow."""
+                     remarks: str = "", user_name: str = "", advance_qty: float | None = None) -> dict[str, Any]:
+    """Before confirmation: change grey issue qty; expected output follows the job portion only."""
     new_issue = _r3(new_issue_qty)
     if new_issue <= 0:
         raise ValueError("Issue qty must be greater than zero")
@@ -232,23 +241,25 @@ def revise_issue_qty(min_id: int, line_id: int, new_issue_qty: float, *, reason:
             raise ValueError("Material Issue is cancelled")
         bom_issue, orig_out, old_out = _line_basis(line)
         old_issue = float(line.get("issue_qty") or 0)
-        if abs(new_issue - old_issue) <= _EPS:
+        old_advance = float(line.get("advance_qty") or 0)
+        advance, production = _split_advance(new_issue, advance_qty, old_advance)
+        if abs(new_issue - old_issue) <= _EPS and abs(advance - old_advance) <= _EPS:
             raise ValueError("Issue qty is unchanged")
-        varies = abs(new_issue - bom_issue) > _EPS
+        varies = abs(new_issue - bom_issue) > _EPS or abs(production - bom_issue) > _EPS
         reason, remarks = validate_reason(reason, remarks, required=varies)
         if not varies:
             reason, remarks = "", ""
-        new_out = expected_output_for_issue(line, new_issue)
+        new_out = expected_output_for_issue(line, production)
         jwo_id = note.get("jwo_id")
         if jwo_id and new_out is not None:
-            _apply_to_jwo_lines(conn, int(jwo_id), line, new_issue, new_out, reason, remarks)
+            _apply_to_jwo_lines(conn, int(jwo_id), line, production, new_out, reason, remarks)
         else:
             new_out = old_out
             rate = float(line.get("rate") or 0)
             conn.execute(
                 """UPDATE min_lines SET bom_issue_qty=COALESCE(bom_issue_qty, issue_qty),
-                    issue_qty=?, amount=?, variance_reason=?, variance_remarks=? WHERE id=?""",
-                (new_issue, new_issue * rate, reason, remarks, line_id),
+                    issue_qty=?, advance_qty=?, amount=?, variance_reason=?, variance_remarks=? WHERE id=?""",
+                (new_issue, advance, new_issue * rate, reason, remarks, line_id),
             )
         _log(conn, note, line, phase=PHASE_PRE, old_issue=old_issue, new_issue=new_issue,
              old_out=old_out, new_out=new_out, reason=reason, remarks=remarks,
@@ -264,9 +275,14 @@ def revise_issue_qty(min_id: int, line_id: int, new_issue_qty: float, *, reason:
             result = create_min_for_jwo(int(jwo_id), jwo["jwo_number"], jwo, jwo.get("lines") or [])
             c2 = purchase_db._connect()
             c2.execute(
-                """UPDATE min_lines SET revised_by=?, revised_at=?
-                   WHERE min_id=? AND TRIM(output_material)=?""",
-                (user_name, _now(), min_id, str(line.get("output_material") or "").strip()),
+                """UPDATE min_lines SET revised_by=?, revised_at=?,
+                      issue_qty=?, advance_qty=?, amount=? * COALESCE(rate,0), expected_output_qty=?
+                   WHERE min_id=? AND TRIM(output_material)=? AND TRIM(material_code)=?""",
+                (
+                    user_name, _now(), new_issue, advance, new_issue, new_out, min_id,
+                    str(line.get("output_material") or "").strip(),
+                    str(line.get("material_code") or "").strip(),
+                ),
             )
             c2.commit()
             c2.close()
@@ -290,7 +306,7 @@ def revise_issue_qty(min_id: int, line_id: int, new_issue_qty: float, *, reason:
 
 
 def correct_confirmed_issue(min_id: int, line_id: int, new_issue_qty: float, *, reason: str,
-                            remarks: str = "", user_name: str = "") -> dict[str, Any]:
+                            remarks: str = "", user_name: str = "", advance_qty: float | None = None) -> dict[str, Any]:
     """After confirmation: authorized correction with stock posting + audit (no silent overwrite)."""
     from ..db.item_db import apply_document_stock_delta, get_item_by_code
 
@@ -306,16 +322,18 @@ def correct_confirmed_issue(min_id: int, line_id: int, new_issue_qty: float, *, 
         if str(note.get("status") or "") != "Confirmed" or not int(note.get("stock_posted") or 0):
             raise ValueError("Only a confirmed (stock posted) Material Issue can be corrected — edit the Draft instead")
         old_issue = float(line.get("issue_qty") or 0)
+        old_advance = float(line.get("advance_qty") or 0)
+        advance, production = _split_advance(new_issue, advance_qty, old_advance)
         delta = _r3(new_issue - old_issue)
-        if abs(delta) <= _EPS:
+        if abs(delta) <= _EPS and abs(advance - old_advance) <= _EPS:
             raise ValueError("Issue qty is unchanged")
         bom_issue, orig_out, old_out = _line_basis(line)
-        new_out = expected_output_for_issue(line, new_issue)
+        new_out = expected_output_for_issue(line, production)
         if new_out is None:
             new_out = old_out
 
         code = str(line.get("material_code") or "").strip()
-        item = get_item_by_code(code) if code else None
+        item = get_item_by_code(code) if code and abs(delta) > _EPS else None
         direction = "OUT" if delta > 0 else "IN"
         if item:
             apply_document_stock_delta(int(item["id"]), abs(delta), direction)
@@ -324,14 +342,14 @@ def correct_confirmed_issue(min_id: int, line_id: int, new_issue_qty: float, *, 
             conn.execute(
                 """UPDATE min_lines SET
                     bom_issue_qty=?, original_output_qty=?,
-                    issue_qty=?, amount=?, output_qty=?, expected_output_qty=?,
+                    issue_qty=?, advance_qty=?, amount=?, output_qty=?, expected_output_qty=?,
                     variance_reason=?, variance_remarks=?, revised_by=?, revised_at=?
                    WHERE id=?""",
-                (bom_issue, orig_out, new_issue, new_issue * rate, new_out, new_out,
+                (bom_issue, orig_out, new_issue, advance, new_issue * rate, new_out, new_out,
                  reason, remarks, user_name, _now(), line_id),
             )
             if note.get("jwo_id") and str(line.get("output_material") or "").strip():
-                _apply_to_jwo_lines(conn, int(note["jwo_id"]), line, new_issue, new_out, reason, remarks)
+                _apply_to_jwo_lines(conn, int(note["jwo_id"]), line, production, new_out, reason, remarks)
             _log(conn, note, line, phase=PHASE_POST, old_issue=old_issue, new_issue=new_issue,
                  old_out=old_out, new_out=new_out, reason=reason, remarks=remarks,
                  user=user_name, stock_posted=bool(item))
@@ -344,11 +362,12 @@ def correct_confirmed_issue(min_id: int, line_id: int, new_issue_qty: float, *, 
     finally:
         conn.close()
 
-    purchase_db._post_min_grey_ledger(
-        note,
-        [{"material_code": code, "issue_qty": abs(delta), "unit": line.get("unit") or "MTR"}],
-        txn="MIN Adjustment - Extra Issue" if delta > 0 else "MIN Adjustment - Returned",
-    )
+    if abs(delta) > _EPS:
+        purchase_db._post_min_grey_ledger(
+            note,
+            [{"material_code": code, "issue_qty": abs(delta), "unit": line.get("unit") or "MTR"}],
+            txn="MIN Adjustment - Extra Issue" if delta > 0 else "MIN Adjustment - Returned",
+        )
     _audit_event(
         min_id, user_name,
         f"Post-issue correction {code}: {_r3(old_issue)} → {new_issue} ({reason}); "

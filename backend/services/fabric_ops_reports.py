@@ -8,8 +8,9 @@ A grey requirement is counted once: printed metres still not allocated on the
 Sales Order, converted by the P-Code BOM. An existing Job Order reduces that
 pending figure by grey already issued. It is not added again.
 
-Processor advance is only grey already issued above the Job Order input.
-It is shown, and it is not deducted from the purchase requirement.
+Advance grey is only the quantity the store marked as advance on the Material Issue.
+Extra metres assigned to the current job increase expected printed output and are not advance.
+Advance is shown, and it is not deducted from the purchase requirement.
 """
 from __future__ import annotations
 
@@ -333,29 +334,70 @@ def aging_report(*, stage: str = "unchecked", bucket: str = "", pcode: str = "")
 
 # ── Printing job orders ──────────────────────────────────────────────────────
 
-def _issued_by_jwo() -> dict[tuple[str, str], dict]:
+def _empty_issue() -> dict:
+    return {"qty": 0.0, "advance": 0.0, "bom": 0.0, "date": "", "refs": []}
+
+
+def _add_issue(slot: dict, r: dict) -> None:
+    qty = float(r.get("issue_qty") or 0)
+    adv = float(r.get("advance_qty") or 0)
+    bom = r.get("bom_issue_qty")
+    slot["qty"] = _r(slot["qty"] + qty)
+    slot["advance"] = _r(slot["advance"] + adv)
+    if bom is not None:
+        slot["bom"] = _r(slot["bom"] + float(bom))
+    day = (r.get("min_date") or "")[:10]
+    if day and (not slot["date"] or day < slot["date"]):
+        slot["date"] = day
+    if r.get("min_number") and r["min_number"] not in slot["refs"]:
+        slot["refs"].append(r["min_number"])
+
+
+def _issued_by_jwo() -> dict[str, dict]:
+    """Confirmed grey issue per Job Order, grey code and P-Code.
+
+    A MIN line belongs to one P-Code (``output_material``). The same grey on
+    two P-Codes must not each receive the whole MIN.
+    """
     conn = purchase_db._connect()
     try:
+        from .jwo_min_notes import _ensure_min_schema
+
+        _ensure_min_schema(conn)
         rows = _rows(
             conn,
-            """SELECT mn.jwo_reference, mn.min_date, mn.min_number, mn.to_vendor,
-                      ml.material_code, ml.issue_qty
+            """SELECT mn.jwo_reference, mn.min_date, mn.min_number,
+                      ml.material_code, ml.issue_qty,
+                      COALESCE(ml.output_material,'') AS output_material,
+                      COALESCE(ml.advance_qty,0) AS advance_qty,
+                      ml.bom_issue_qty
                FROM material_issue_notes mn
                JOIN min_lines ml ON ml.min_id = mn.id
                WHERE mn.status IN ('Confirmed','Issued')""",
         )
     finally:
         conn.close()
-    out: dict[tuple[str, str], dict] = {}
+    by_pcode: dict[tuple[str, str, str], dict] = {}
+    blank: dict[tuple[str, str], dict] = {}
     for r in rows:
-        key = ((r.get("jwo_reference") or "").strip(), (r.get("material_code") or "").strip())
-        slot = out.setdefault(key, {"qty": 0.0, "date": "", "refs": []})
-        slot["qty"] = _r(slot["qty"] + float(r.get("issue_qty") or 0))
-        day = (r.get("min_date") or "")[:10]
-        if day and (not slot["date"] or day < slot["date"]):
-            slot["date"] = day
-        if r.get("min_number") and r["min_number"] not in slot["refs"]:
-            slot["refs"].append(r["min_number"])
+        jwo = (r.get("jwo_reference") or "").strip()
+        grey = (r.get("material_code") or "").strip()
+        pcode = (r.get("output_material") or "").strip()
+        if pcode:
+            slot = by_pcode.setdefault((jwo, grey, pcode), _empty_issue())
+        else:
+            slot = blank.setdefault((jwo, grey), _empty_issue())
+        _add_issue(slot, r)
+    return {"by_pcode": by_pcode, "blank": blank}
+
+
+def _share_issue(slot: dict, share: float) -> dict:
+    if share >= 1 - 1e-9:
+        return slot
+    out = dict(slot)
+    out["qty"] = _r(float(slot["qty"]) * share)
+    out["advance"] = _r(float(slot["advance"]) * share)
+    out["bom"] = _r(float(slot["bom"]) * share)
     return out
 
 
@@ -406,7 +448,8 @@ def printing_jo_lines(
             continue
         if not _like(processor, h.get("processor_name") or ""):
             continue
-        for ln in by_jwo.get(int(h["id"]), []):
+        header_lines = by_jwo.get(int(h["id"]), [])
+        for ln in header_lines:
             grey = (ln.get("input_material") or "").strip()
             printed = (ln.get("output_material") or "").strip()
             if not _like(grey_code, grey):
@@ -415,18 +458,35 @@ def printing_jo_lines(
                 continue
             required = float(ln.get("input_qty") or 0)
             output = float(ln.get("output_qty") or 0)
-            iss = issued.get((h.get("jwo_number") or "", grey), {"qty": 0.0, "date": "", "refs": []})
+            jwo_no = h.get("jwo_number") or ""
+            iss = issued["by_pcode"].get((jwo_no, grey, printed))
+            if iss is None:
+                pool = issued["blank"].get((jwo_no, grey), _empty_issue())
+                siblings = [
+                    x for x in header_lines
+                    if (x.get("input_material") or "").strip() == grey
+                ]
+                inputs = sum(float(x.get("input_qty") or 0) for x in siblings) or float(len(siblings) or 1)
+                share = (float(ln.get("input_qty") or 0) / inputs) if len(siblings) > 1 else 1.0
+                iss = _share_issue(pool, share)
             issued_qty = float(iss["qty"])
-            received = float(received_map.get((h.get("jwo_number") or "", printed), 0))
-            balance_issue = _r(max(0.0, required - issued_qty))
+            advance_qty = min(issued_qty, float(iss.get("advance") or 0))
+            for_job = _r(max(0.0, issued_qty - advance_qty))
+            original = ln.get("original_input_qty")
+            bom_grey = float(iss["bom"]) if float(iss.get("bom") or 0) > _EPS else (
+                float(original) if original is not None else required
+            )
+            extra_printing = _r(max(0.0, for_job - bom_grey))
+            received = float(received_map.get((jwo_no, printed), 0))
+            balance_issue = _r(max(0.0, required - for_job))
             pending_recv = _r(max(0.0, output - received))
             header_status = (h.get("status") or "").strip()
             closed = header_status.lower() in ("closed", "complete", "completed")
             if closed or (output > 0 and received + _EPS >= output):
                 state = "Completed"
-            elif issued_qty <= _EPS:
+            elif for_job <= _EPS:
                 state = "Issue pending"
-            elif issued_qty + _EPS < required:
+            elif for_job + _EPS < required:
                 state = "Partially issued"
             elif received > _EPS:
                 state = "Partially received"
@@ -456,15 +516,19 @@ def printing_jo_lines(
                 "header_status": header_status,
                 "grey_code": grey,
                 "pcode": printed,
+                "bom_grey": _r(bom_grey),
                 "grey_required": _r(required),
                 "grey_issued": _r(issued_qty),
+                "grey_for_job": for_job,
+                "extra_printing": extra_printing,
+                "advance_grey": _r(advance_qty),
                 "grey_balance": balance_issue,
                 "issue_date": iss.get("date") or "",
                 "min_refs": ", ".join(iss.get("refs") or []),
                 "output_qty": _r(output),
                 "printed_received": _r(received),
                 "printed_pending": pending_recv,
-                "under_processing": _r(pending_recv if issued_qty > _EPS and state != "Completed" else 0),
+                "under_processing": _r(pending_recv if for_job > _EPS and state != "Completed" else 0),
                 "state": state,
                 "display_status": display,
                 "delayed": delayed,
@@ -480,8 +544,12 @@ def printing_jo_report(**kwargs) -> dict:
         "rows": lines,
         "totals": {
             "job_orders": len({r["jwo_number"] for r in lines}),
+            "bom_grey": _r(sum(r["bom_grey"] for r in lines)),
             "grey_required": _r(sum(r["grey_required"] for r in lines)),
             "grey_issued": _r(sum(r["grey_issued"] for r in lines)),
+            "grey_for_job": _r(sum(r["grey_for_job"] for r in lines)),
+            "extra_printing": _r(sum(r["extra_printing"] for r in lines)),
+            "advance_grey": _r(sum(r["advance_grey"] for r in lines)),
             "grey_balance": _r(sum(r["grey_balance"] for r in lines)),
             "printed_received": _r(sum(r["printed_received"] for r in lines)),
             "printed_pending": _r(sum(r["printed_pending"] for r in lines)),
@@ -664,7 +732,7 @@ def grey_issue_pending(
     adv: dict[str, list[dict]] = {}
     by_proc_grey: dict[tuple[str, str], float] = {}
     for r in jo:
-        extra = max(0.0, float(r["grey_issued"]) - float(r["grey_required"]))
+        extra = float(r.get("advance_grey") or 0)
         if extra <= _EPS or not r["grey_code"]:
             continue
         key = (r["processor_name"], r["grey_code"])
@@ -780,7 +848,7 @@ def grey_issue_pending(
         "note": (
             "Each Sales Order and P-Code is counted once. "
             "Grey already issued on a Printing Job Order reduces the pending issue. "
-            "Processor advance (extra grey already with a processor) is shown and is not deducted."
+            "Advance grey is only what the Material Issue marked as advance. It is shown and is not deducted."
         ),
     }
 
@@ -795,7 +863,9 @@ def processor_report(*, processor: str = "", grey_code: str = "", pcode: str = "
         g = grouped.setdefault(name, {
             "processor_name": name,
             "grey_issued": 0.0,
+            "bom_grey": 0.0,
             "grey_required": 0.0,
+            "extra_printing": 0.0,
             "printed_received": 0.0,
             "printed_pending": 0.0,
             "under_processing": 0.0,
@@ -805,9 +875,11 @@ def processor_report(*, processor: str = "", grey_code: str = "", pcode: str = "
             "oldest_issue": "",
         })
         g["grey_issued"] = _r(g["grey_issued"] + r["grey_issued"])
+        g["bom_grey"] = _r(g["bom_grey"] + r["bom_grey"])
         g["grey_required"] = _r(g["grey_required"] + r["grey_required"])
-        g["advance_grey"] = _r(g.get("advance_grey", 0) + max(0.0, r["grey_issued"] - r["grey_required"]))
-        g["allocated_to_jobs"] = _r(g.get("allocated_to_jobs", 0) + min(r["grey_issued"], r["grey_required"]))
+        g["extra_printing"] = _r(g["extra_printing"] + r["extra_printing"])
+        g["advance_grey"] = _r(g.get("advance_grey", 0) + r["advance_grey"])
+        g["allocated_to_jobs"] = _r(g.get("allocated_to_jobs", 0) + r["grey_for_job"])
         g["printed_received"] = _r(g["printed_received"] + r["printed_received"])
         g["printed_pending"] = _r(g["printed_pending"] + r["printed_pending"])
         g["under_processing"] = _r(g["under_processing"] + r["under_processing"])
@@ -828,6 +900,8 @@ def processor_report(*, processor: str = "", grey_code: str = "", pcode: str = "
         rows.append({
             "processor_name": g["processor_name"],
             "grey_issued": issued,
+            "bom_grey": g["bom_grey"],
+            "extra_printing": g["extra_printing"],
             "allocated_to_jobs": allocated,
             "advance_grey": advance,
             "advance_rfd": 0.0,
@@ -843,7 +917,14 @@ def processor_report(*, processor: str = "", grey_code: str = "", pcode: str = "
     return {
         "rows": rows,
         "lines": lines,
-        "note": "Advance grey is metres issued above the Job Order. Advance RFD is not posted yet.",
+        "note": (
+            "Grey issued is the confirmed Material Issue, once per P-Code. "
+            "On current jobs is the part assigned to this Job Order. "
+            "Extra printing is issue above the original BOM that still belongs to this job. "
+            "Advance grey is only the quantity marked as advance on the Material Issue. "
+            "Under process, received and pending receive are printed metres, not grey. "
+            "Using advance grey on a future Job Order is not posted yet."
+        ),
     }
 
 

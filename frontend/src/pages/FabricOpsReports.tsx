@@ -220,7 +220,7 @@ export default function FabricOpsReports() {
             ['Grey issue pending', s.grey_issue_pending],
             ['Issuable today', s.immediately_issuable],
             ['Purchase still required', s.purchase_requirement],
-            ['Processor extra grey', s.processor_advance_qty],
+            ['Advance grey with processors', s.processor_advance_qty],
             ['Open printing jobs', s.open_job_orders],
             ['Delayed printing jobs', s.delayed_job_orders],
           ].map(([label, val]) => (
@@ -316,11 +316,14 @@ export default function FabricOpsReports() {
               { key: 'processor_name', label: 'Processor' },
               { key: 'grey_code', label: 'Grey' },
               { key: 'pcode', label: 'P-Code' },
-              { key: 'grey_required', label: 'Grey req', num: true },
-              { key: 'grey_issued', label: 'Issued', num: true },
-              { key: 'grey_balance', label: 'To issue', num: true },
-              { key: 'printed_received', label: 'Received', num: true },
-              { key: 'printed_pending', label: 'To receive', num: true },
+              { key: 'bom_grey', label: 'BOM grey (MTR)', num: true },
+              { key: 'grey_issued', label: 'Grey issued (MTR)', num: true },
+              { key: 'grey_for_job', label: 'For this job (MTR)', num: true },
+              { key: 'extra_printing', label: 'Extra printing (MTR)', num: true },
+              { key: 'advance_grey', label: 'Advance grey (MTR)', num: true },
+              { key: 'output_qty', label: 'Expected print (MTR)', num: true },
+              { key: 'printed_received', label: 'Printed received', num: true },
+              { key: 'printed_pending', label: 'Printed pending', num: true },
               { key: 'issue_date', label: 'Issue date' },
               { key: 'expected_return_date', label: 'Expected' },
               { key: 'pending_days', label: 'Pending days', num: true },
@@ -352,7 +355,7 @@ export default function FabricOpsReports() {
                 { key: 'inhouse_available', label: 'In-house', num: true },
                 { key: 'immediately_issuable', label: 'Issuable now', num: true },
                 { key: 'balance_shortage', label: 'Balance pending', num: true },
-                { key: 'processor_advance_qty', label: 'Processor extra', num: true },
+                { key: 'processor_advance_qty', label: 'Advance grey', num: true },
                 { key: 'purchase_requirement', label: 'Purchase', num: true },
               ]}
               rows={greyIssue.data?.summary || []}
@@ -396,12 +399,14 @@ export default function FabricOpsReports() {
           <Table
             columns={[
               { key: 'processor_name', label: 'Processor', drill: true },
-              { key: 'grey_issued', label: 'Grey issued', num: true },
-              { key: 'allocated_to_jobs', label: 'On current jobs', num: true },
-              { key: 'advance_grey', label: 'Extra grey', num: true },
-              { key: 'under_processing', label: 'Under process', num: true },
-              { key: 'printed_received', label: 'Received', num: true },
-              { key: 'printed_pending', label: 'Pending receive', num: true },
+              { key: 'bom_grey', label: 'BOM grey (MTR)', num: true },
+              { key: 'grey_issued', label: 'Grey issued (MTR)', num: true },
+              { key: 'allocated_to_jobs', label: 'On current jobs (MTR)', num: true },
+              { key: 'extra_printing', label: 'Extra printing (MTR)', num: true },
+              { key: 'advance_grey', label: 'Advance grey (MTR)', num: true },
+              { key: 'under_processing', label: 'Under process (printed)', num: true },
+              { key: 'printed_received', label: 'Received (printed)', num: true },
+              { key: 'printed_pending', label: 'Pending receive (printed)', num: true },
               { key: 'open_orders', label: 'Open', num: true },
               { key: 'delayed_orders', label: 'Delayed', num: true },
               { key: 'days_with_processor', label: 'Days', num: true },
@@ -423,7 +428,7 @@ export default function FabricOpsReports() {
             <button type="button" className="text-xs" onClick={() => setDrill(null)}>Close</button>
           </div>
           <Table
-            columns={(drill[0] ? Object.keys(drill[0]) : []).filter(k => k !== 'processor_advance').slice(0, 12).map(k => ({
+            columns={(drill[0] ? Object.keys(drill[0]) : []).filter(k => k !== 'processor_advance').slice(0, 18).map(k => ({
               key: k,
               label: k.replace(/_/g, ' '),
               num: typeof drill[0]?.[k] === 'number',
