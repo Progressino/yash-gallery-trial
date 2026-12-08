@@ -165,14 +165,14 @@ export default function FabricRejectionDesk() {
               })}>
               Raise debit note
             </button>
-            {pick.debit_no && (
+            {Boolean(pick.debit_no) && (
               <>
                 <button type="button" className="px-2 py-1 rounded bg-white border" disabled={post.isPending}
-                  onClick={() => post.mutate({ url: `/fabric-warehouse/ops/rejections/debit/${pick.debit_no}/approve` })}>
+                  onClick={() => post.mutate({ url: `/fabric-warehouse/ops/rejections/debit/${String(pick.debit_no)}/approve` })}>
                   Approve
                 </button>
                 <button type="button" className="px-2 py-1 rounded bg-white border"
-                  onClick={() => window.open(`/api/fabric-warehouse/ops/rejections/debit/${pick.debit_no}/print`, '_blank')}>
+                  onClick={() => window.open(`/api/fabric-warehouse/ops/rejections/debit/${String(pick.debit_no)}/print`, '_blank')}>
                   Print debit note
                 </button>
               </>
