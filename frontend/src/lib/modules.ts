@@ -70,6 +70,7 @@ export const PATH_MODULE: Record<string, ModuleKey> = {
   '/gate': 'purchase',
   '/tna': 'tna',
   '/production': 'production',
+  '/finishing': 'production',
   '/stitching-costing': 'stitching',
   '/grey': 'grey',
   '/fabric-warehouse': 'grey',

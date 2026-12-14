@@ -3,6 +3,7 @@ export const ERP_MODULE_PATH_PREFIXES = [
   '/purchase',
   '/gate',
   '/production',
+  '/finishing',
   '/items',
   '/sales',
   '/grey',

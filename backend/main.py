@@ -39,6 +39,7 @@ from .routers.sales import router as sales_router
 from .routers.purchase import router as purchase_router
 from .routers.tna import router as tna_router
 from .routers.production import router as production_router
+from .routers.piece_tracking import router as piece_tracking_router
 from .routers.grey import router as grey_router
 from .routers.fabric_warehouse import router as fabric_warehouse_router
 from .routers.stitching import router as stitching_router
@@ -3876,6 +3877,7 @@ app.include_router(sales_router,       prefix="/api/sales",      tags=["sales"])
 app.include_router(purchase_router,    prefix="/api/purchase",   tags=["purchase"])
 app.include_router(tna_router,         prefix="/api/tna",        tags=["tna"])
 app.include_router(production_router,  prefix="/api/production", tags=["production"])
+app.include_router(piece_tracking_router, prefix="/api/piece-tracking", tags=["piece-tracking"])
 app.include_router(grey_router,        prefix="/api/grey",       tags=["grey"])
 app.include_router(fabric_warehouse_router, prefix="/api/fabric-warehouse", tags=["fabric-warehouse"])
 app.include_router(stitching_router,   prefix="/api/stitching",  tags=["stitching"])

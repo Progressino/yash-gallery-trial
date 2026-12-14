@@ -36,6 +36,7 @@ const Purchase    = lazy(() => import('./pages/Purchase'))
 const GateInward  = lazy(() => import('./pages/GateInward'))
 const TNA         = lazy(() => import('./pages/TNA'))
 const Production  = lazy(() => import('./pages/Production'))
+const PieceTracking = lazy(() => import('./pages/PieceTracking'))
 const StitchingCosting = lazy(() => import('./pages/StitchingCosting'))
 const GreyFabric  = lazy(() => import('./pages/GreyFabric'))
 const FabricWarehouse = lazy(() => import('./pages/FabricWarehouse'))
@@ -357,6 +358,7 @@ export default function App() {
               <Route path="gate"      element={<GateInward />} />
               <Route path="tna"       element={<TNA />} />
               <Route path="production" element={<Production />} />
+              <Route path="finishing" element={<PieceTracking />} />
               <Route path="stitching-costing" element={<StitchingCosting />} />
               <Route path="grey"      element={<GreyFabric />} />
               <Route path="fabric-warehouse" element={<FabricWarehouse />} />

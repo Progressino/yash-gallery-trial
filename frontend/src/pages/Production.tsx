@@ -6,6 +6,7 @@ import { useTrackTab } from '../lib/usageTracker'
 import { useAuth, mayAccessErpAdmin } from '../store/auth'
 import { barcodePrintBlock, fetchDocBarcode } from '../lib/docBarcode'
 import { fetchItemImageDataUrlMap, printThumbHtml } from '../lib/itemImage'
+import SkuImageButton from '../components/SkuImageButton'
 import { brandLogoDataUrl, brandPrintHeaderHtml, BRAND_PRINT_CSS } from '../lib/printBrand'
 import {
   appendManualJoLine,
@@ -3041,6 +3042,9 @@ export default function Production() {
                 <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-medium">manual SO</span>
               )}
               {' · '}SKU: <b>{formatJoHeaderSku(jo)}</b>
+              <span className="ml-1 align-middle">
+                <SkuImageButton code={jo.sku || jo.lines?.[0]?.sku || ''} />
+              </span>
             </p>
             {/* Routing bar */}
             {jo.routing && jo.routing.length > 0 && (

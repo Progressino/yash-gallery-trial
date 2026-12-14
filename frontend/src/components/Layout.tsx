@@ -42,6 +42,7 @@ const NAV_GROUPS: { label: string; items: NavItem[] }[] = [
       { to: '/gate', module: 'purchase', label: 'Gate Scan (GIN)', short: '📷' },
       { to: '/tna', module: 'tna', label: 'TNA Calendar', short: '📅' },
       { to: '/production', module: 'production', label: 'Production', short: '⚙️' },
+      { to: '/finishing', module: 'production', label: 'Finishing & Warehouse', short: '🏷️' },
       { to: '/stitching-costing', module: 'stitching', label: 'Stitching Costing', short: '🧵' },
       { to: '/grey', module: 'grey', label: 'Grey Fabric', short: '🧵' },
       { to: '/fabric-warehouse', module: 'grey', label: 'Fabric Warehouse', short: '🏬' },
