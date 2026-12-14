@@ -168,6 +168,24 @@ def test_jwo_form_input_change_uses_same_reverse_calc():
     assert jl2["original_output_qty"] == 500 and jl2["variance_reason"] == "Vendor MOQ"
 
 
+def test_confirming_the_issue_sets_the_job_order_status():
+    _seed_stock(GREY, 1000)
+    jid = _jwo()
+    assert purchase_db.get_jwo_by_id(jid)["status"] == "Draft"
+    note = get_min_by_jwo_id(jid)
+    purchase_db.update_min_status(note["id"], "Confirmed")
+    assert purchase_db.get_jwo_by_id(jid)["status"] == "Issued to Processor"
+    with pytest.raises(ValueError, match="Cannot cancel"):
+        purchase_db.update_jwo_status(jid, "Cancelled")
+    conn = purchase_db._connect()
+    conn.execute("UPDATE min_lines SET issue_qty=100 WHERE min_id=?", (note["id"],))
+    conn.commit()
+    conn.close()
+    assert purchase_db.refresh_jwo_status(jid) == "Partially Issued"
+    purchase_db.update_min_status(note["id"], "Cancelled")
+    assert purchase_db.get_jwo_by_id(jid)["status"] == "Draft"
+
+
 def test_confirmed_issue_blocks_direct_edits():
     _seed_stock(GREY, 1000)
     jid = _jwo()

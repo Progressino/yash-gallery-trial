@@ -90,7 +90,7 @@ def test_printing_jo_pending_days_separate_from_overdue():
     rep = ops.printing_jo_report()
     row = rep["rows"][0]
     assert row["jwo_number"] == num
-    assert row["state"] == "Issue pending"
+    assert row["state"] == "Issue Pending"
     assert row["grey_balance"] == 102
     assert row["pending_days"] == 10
     assert row["overdue_days"] == 2
@@ -244,3 +244,42 @@ def test_same_grey_is_counted_once_per_pcode():
     assert by_p == {"P1198": 703, "P1199": 630}
     printed = ops.printing_jo_report(processor="Alif")
     assert printed["totals"]["grey_issued"] == pytest.approx(1333, abs=0.01)
+    # Header was left as Draft. The report still files it under the issue, not the manual status.
+    assert printed["rows"][0]["state"] == "Issued to Processor"
+    assert ops.printing_jo_report(status="Issued to Processor")["totals"]["job_orders"] == 1
+
+
+def test_grey_pending_follows_the_style_bom_on_a_size_line():
+    types = _types()
+    style = item_db.create_item("KURTI", "KURTI", types["FG"], uom="PCS")
+    item_db.create_item("KURTI-M", "KURTI", types["FG"], uom="PCS")
+    p = item_db.create_item("P100", "Floral", types["SFG"], uom="MTR")
+    g = item_db.create_item("Rayon", "Rayon Grey", types["GF"], uom="MTR")
+    conn = sqlite3.connect(item_db.DB_PATH)
+    conn.execute("UPDATE items SET stock=40 WHERE id=?", (g,))
+    conn.commit()
+    conn.close()
+    style_bom = item_db.create_bom(style, "Style", is_default=0)
+    item_db.add_bom_line(style_bom, "P100", component_type="SFG", quantity=2, unit="MTR", component_item_id=p)
+    grey_bom = item_db.create_bom(p, "Grey", is_default=0)
+    item_db.add_bom_line(grey_bom, "Rayon", component_type="GF", quantity=1.1, unit="MTR", component_item_id=g)
+    so = sales_db.create_order({
+        "so_date": "2026-11-01", "status": "Approved",
+        "lines": [{"sku": "KURTI-M", "qty": 10}, {"sku": "KURTI-L", "qty": 5}],
+    })
+    # Both sizes use the style BOM and become one Sales Order + P-Code row.
+    # 15 pcs × 2 m printed × 1.1 grey = 33.
+    rep = ops.grey_issue_pending()
+    assert len(rep["rows"]) == 1
+    row = rep["rows"][0]
+    assert row["so_number"] == so
+    assert row["pcode"] == "P100"
+    assert row["grey_code"] == "Rayon"
+    assert row["grey_issue_pending"] == pytest.approx(33, abs=0.01)
+    assert row["jo_created"] == "Not created"
+    assert row["pr_numbers"] == ""
+    assert row["immediately_issuable"] == pytest.approx(33)
+    assert rep["date_scope"] == ""
+    dated = ops.grey_issue_pending(from_date="2026-12-01")
+    assert dated["rows"] == []
+    assert dated["date_scope"] == "sales_order_date"

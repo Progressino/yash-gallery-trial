@@ -368,6 +368,8 @@ def correct_confirmed_issue(min_id: int, line_id: int, new_issue_qty: float, *, 
             [{"material_code": code, "issue_qty": abs(delta), "unit": line.get("unit") or "MTR"}],
             txn="MIN Adjustment - Extra Issue" if delta > 0 else "MIN Adjustment - Returned",
         )
+    if note.get("jwo_id"):
+        purchase_db.refresh_jwo_status(int(note["jwo_id"]))
     _audit_event(
         min_id, user_name,
         f"Post-issue correction {code}: {_r3(old_issue)} → {new_issue} ({reason}); "

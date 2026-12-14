@@ -896,7 +896,11 @@ def mark_pr_lines_ordered(pr_id: int, updates: list):
 # ── Job Work Orders ───────────────────────────────────────────────────────────
 def list_jwos(status=None):
     conn = _connect()
-    q = "SELECT * FROM jwo_headers WHERE status=? ORDER BY id DESC" if status else "SELECT * FROM jwo_headers ORDER BY id DESC"
+    if status == "Issue Pending":
+        q = "SELECT * FROM jwo_headers WHERE status IN ('Issue Pending','Draft') ORDER BY id DESC"
+        status = None
+    else:
+        q = "SELECT * FROM jwo_headers WHERE status=? ORDER BY id DESC" if status else "SELECT * FROM jwo_headers ORDER BY id DESC"
     rows = conn.execute(q, (status,) if status else ()).fetchall()
     result = []
     for r in rows:
@@ -1116,9 +1120,150 @@ def create_jwo(data: dict):
         pass
     return num
 
+def sync_jwo_status(conn, jwo_id: int) -> str:
+    """Set the Job Order status from the confirmed issue and the printed receipt.
+
+    Draft stays Draft until grey is confirmed, so the order can still be edited.
+    The reports show that Draft as Issue Pending. Cancelled is left alone.
+    A short closure (Closed) stays Closed until the expected print is fully received.
+    """
+    row = conn.execute("SELECT * FROM jwo_headers WHERE id=?", (int(jwo_id),)).fetchone()
+    if not row:
+        return ""
+    current = (row["status"] or "").strip()
+    if current == "Cancelled":
+        return current
+    lines = [dict(r) for r in conn.execute("SELECT * FROM jwo_lines WHERE jwo_id=?", (int(jwo_id),))]
+    if not lines:
+        return current
+    has_advance = any(c[1] == "advance_qty" for c in conn.execute("PRAGMA table_info(min_lines)"))
+    adv = "COALESCE(ml.advance_qty,0)" if has_advance else "0"
+    issued_rows = [dict(r) for r in conn.execute(
+        f"""SELECT COALESCE(ml.output_material,'') AS output_material,
+                   COALESCE(ml.material_code,'') AS material_code,
+                   COALESCE(ml.issue_qty,0) AS issue_qty,
+                   {adv} AS advance_qty
+            FROM min_lines ml
+            JOIN material_issue_notes m ON m.id = ml.min_id
+            WHERE m.status IN ('Confirmed','Issued')
+              AND (m.jwo_id=? OR m.jwo_reference=?)""",
+        (int(jwo_id), row["jwo_number"]),
+    )]
+    received = {
+        (r["material_code"] or ""): float(r["qty"] or 0)
+        for r in conn.execute(
+            """SELECT gl.material_code AS material_code,
+                      SUM(COALESCE(gl.accepted_qty,0)) AS qty
+               FROM grn_lines gl
+               JOIN grn_headers gh ON gh.id = gl.grn_id
+               WHERE gh.grn_type='JWO Receipt' AND gh.reference_number=?
+                 AND COALESCE(gh.status,'') NOT IN ('Cancelled','Rejected')
+               GROUP BY gl.material_code""",
+            (row["jwo_number"],),
+        )
+    }
+    any_issued = False
+    full_issue = True
+    any_recv = False
+    full_recv = True
+    has_need = False
+    for ln in lines:
+        req = float(ln.get("input_qty") or 0)
+        out_code = (ln.get("output_material") or "").strip()
+        grey = (ln.get("input_material") or "").strip()
+        got = 0.0
+        for iss in issued_rows:
+            om = (iss.get("output_material") or "").strip()
+            mc = (iss.get("material_code") or "").strip()
+            qty = max(0.0, float(iss.get("issue_qty") or 0) - float(iss.get("advance_qty") or 0))
+            if om and om == out_code:
+                got += qty
+            elif not om and mc == grey and len(lines) == 1:
+                got += qty
+        if got > 0.05:
+            any_issued = True
+        if req > 0.05:
+            has_need = True
+            if got + 0.05 < req:
+                full_issue = False
+        rec = float(received.get(out_code, 0))
+        exp = float(ln.get("output_qty") or 0)
+        if rec > 0.05:
+            any_recv = True
+        if exp > 0.05 and rec + 0.05 < exp:
+            full_recv = False
+    if not has_need:
+        full_issue = any_issued
+    if any_recv and full_recv:
+        target = "Completed"
+    elif any_recv:
+        target = "Partially Received"
+    elif any_issued and full_issue:
+        target = "Issued to Processor"
+    elif any_issued:
+        target = "Partially Issued"
+    else:
+        target = "Draft"
+    if current == "Closed" and target != "Completed":
+        return current
+    if target != current:
+        conn.execute("UPDATE jwo_headers SET status=? WHERE id=?", (target, int(jwo_id)))
+    return target
+
+
+def refresh_jwo_status(jwo_id: int) -> str:
+    conn = _connect()
+    try:
+        status = sync_jwo_status(conn, int(jwo_id))
+        conn.commit()
+        return status
+    finally:
+        conn.close()
+
+
+def refresh_open_jwo_statuses() -> int:
+    """Bring existing Job Orders in line with their issue and receipt. Cancelled orders are skipped."""
+    conn = _connect()
+    try:
+        ids = [int(r[0]) for r in conn.execute(
+            "SELECT id FROM jwo_headers WHERE COALESCE(status,'') != 'Cancelled'"
+        )]
+        for jid in ids:
+            sync_jwo_status(conn, jid)
+        conn.commit()
+        return len(ids)
+    finally:
+        conn.close()
+
+
 def update_jwo_status(jwoid: int, status: str):
-    conn = _connect(); conn.execute("UPDATE jwo_headers SET status=? WHERE id=?", (status, jwoid))
-    conn.commit(); conn.close()
+    new = (status or "").strip()
+    if new in ("Cancelled", "Closed"):
+        try:
+            from .document_audit_db import assert_doc_editable, dependency_blockers
+
+            assert_doc_editable("JWO", int(jwoid))
+            if new == "Cancelled":
+                blockers = list(dependency_blockers("JWO", int(jwoid)))
+                conn = _connect()
+                confirmed = conn.execute(
+                    """SELECT COUNT(*) FROM material_issue_notes
+                       WHERE jwo_id=? AND status IN ('Confirmed','Issued')""",
+                    (int(jwoid),),
+                ).fetchone()[0]
+                conn.close()
+                if int(confirmed or 0) > 0:
+                    blockers.append("a Material Issue is confirmed — cancel that issue before cancelling the Job Order")
+                if blockers:
+                    raise ValueError("Cannot cancel this Job Order: " + "; ".join(blockers))
+        except ValueError:
+            raise
+        except Exception:
+            pass
+    conn = _connect()
+    conn.execute("UPDATE jwo_headers SET status=? WHERE id=?", (new, jwoid))
+    conn.commit()
+    conn.close()
 
 def update_jwo(jwoid: int, data: dict):
     try:
@@ -1262,26 +1407,9 @@ def _validate_jwo_grn(conn, jwo_number: str, lines: list, exclude_grn_id: int | 
 
 
 def _maybe_close_jwo_after_grn(conn, jwo_number: str) -> None:
-    from ..services.document_qty_control import po_should_auto_close, tolerance_pct
-
-    jwo = conn.execute("SELECT * FROM jwo_headers WHERE jwo_number=?", (jwo_number,)).fetchone()
-    if not jwo:
-        return
-    lines = conn.execute("SELECT * FROM jwo_lines WHERE jwo_id=?", (jwo["id"],)).fetchall()
-    all_done = True
-    has_line = False
-    for jl in lines:
-        ordered = float(jl["output_qty"] or 0)
-        if ordered <= 0:
-            continue
-        has_line = True
-        received = _grn_accepted_for_jwo_line(conn, jwo_number, jl["output_material"])
-        tol = tolerance_pct(jl["process_type"] or "SFG", jl["output_material"])
-        if not po_should_auto_close(ordered, received, tol):
-            all_done = False
-            break
-    if all_done and has_line:
-        conn.execute("UPDATE jwo_headers SET status='Closed' WHERE id=?", (jwo["id"],))
+    jwo = conn.execute("SELECT id FROM jwo_headers WHERE jwo_number=?", (jwo_number,)).fetchone()
+    if jwo:
+        sync_jwo_status(conn, int(jwo["id"]))
 
 
 def _reverse_grn_inventory_sync(conn, grn_id: int, grn_number: str, data: dict) -> None:
@@ -1784,16 +1912,15 @@ def update_grn_status(grnid: int, status: str, qc_by: str = ""):
                 "UPDATE po_headers SET status='Draft' WHERE po_number=? AND status='Closed'",
                 (ref,),
             )
-        elif hdr["grn_type"] == "JWO Receipt" and ref:
-            conn.execute(
-                "UPDATE jwo_headers SET status='Draft' WHERE jwo_number=? AND status='Closed'",
-                (ref,),
-            )
         conn.execute("UPDATE grn_headers SET inventory_posted=0 WHERE id=?", (grnid,))
     conn.execute(
         "UPDATE grn_headers SET status=?,qc_checked_by=?,qc_date=? WHERE id=?",
         (status, qc_by, datetime.now().strftime("%Y-%m-%d"), grnid),
     )
+    if hdr["grn_type"] == "JWO Receipt" and ref:
+        jwo = conn.execute("SELECT id FROM jwo_headers WHERE jwo_number=?", (ref,)).fetchone()
+        if jwo:
+            sync_jwo_status(conn, int(jwo["id"]))
     if status in ("Posted", "Verified") and int(hdr["inventory_posted"] or 0) == 0:
         data = dict(hdr)
         data["lines"] = lines
@@ -1806,7 +1933,7 @@ def get_purchase_stats():
     stats = {
         'open_prs': conn.execute("SELECT COUNT(*) FROM pr_headers WHERE status NOT IN ('Closed','Rejected')").fetchone()[0],
         'open_pos': conn.execute("SELECT COUNT(*) FROM po_headers WHERE status NOT IN ('Closed','Cancelled')").fetchone()[0],
-        'open_jwos': conn.execute("SELECT COUNT(*) FROM jwo_headers WHERE status NOT IN ('Closed','Cancelled')").fetchone()[0],
+        'open_jwos': conn.execute("SELECT COUNT(*) FROM jwo_headers WHERE status NOT IN ('Closed','Cancelled','Completed')").fetchone()[0],
         'pending_grns': conn.execute("SELECT COUNT(*) FROM grn_headers WHERE status='Draft'").fetchone()[0],
         'total_suppliers': conn.execute("SELECT COUNT(*) FROM suppliers WHERE active=1").fetchone()[0],
         'total_processors': conn.execute("SELECT COUNT(*) FROM processors WHERE active=1").fetchone()[0],
@@ -2044,6 +2171,14 @@ def update_min_status(minid: int, status: str):
         )
     else:
         conn.execute("UPDATE material_issue_notes SET status=? WHERE id=?", (new_status, minid))
+    jwo_id = note.get("jwo_id")
+    if not jwo_id and note.get("jwo_reference"):
+        found = conn.execute(
+            "SELECT id FROM jwo_headers WHERE jwo_number=?", (note.get("jwo_reference"),)
+        ).fetchone()
+        jwo_id = found["id"] if found else None
+    if jwo_id:
+        sync_jwo_status(conn, int(jwo_id))
     conn.commit()
     conn.close()
 

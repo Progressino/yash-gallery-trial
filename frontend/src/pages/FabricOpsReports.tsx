@@ -201,10 +201,10 @@ export default function FabricOpsReports() {
           {tab === 'printing' && (
             <select value={status} onChange={e => setStatus(e.target.value)} className="border rounded px-2 py-1">
               <option value="">Status: any</option>
-              <option>Issue pending</option>
-              <option>Partially issued</option>
-              <option>Under processing</option>
-              <option>Partially received</option>
+              <option>Issue Pending</option>
+              <option>Partially Issued</option>
+              <option>Issued to Processor</option>
+              <option>Partially Received</option>
               <option>Completed</option>
               <option>Delayed</option>
             </select>
@@ -303,9 +303,9 @@ export default function FabricOpsReports() {
         <div className="rounded-xl border bg-white">
           <div className="px-3 py-2 text-[11px] text-gray-500 flex flex-wrap gap-3">
             <span>Jobs {n(printing.data?.totals?.job_orders)}</span>
-            <span>Issue pending {n(printing.data?.totals?.issue_pending)}</span>
-            <span>Partial issue {n(printing.data?.totals?.partially_issued)}</span>
-            <span>Under process {n(printing.data?.totals?.under_processing)}</span>
+            <span>Issue Pending {n(printing.data?.totals?.issue_pending)}</span>
+            <span>Partially Issued {n(printing.data?.totals?.partially_issued)}</span>
+            <span>Issued to Processor {n(printing.data?.totals?.under_processing)}</span>
             <span>Delayed {n(printing.data?.totals?.delayed)}</span>
             <span>Pending days and overdue days are separate columns.</span>
           </div>
@@ -377,6 +377,8 @@ export default function FabricOpsReports() {
                 { key: 'printed_allocated', label: 'Allocated', num: true },
                 { key: 'printed_balance', label: 'Printed bal', num: true },
                 { key: 'grey_required', label: 'Grey req', num: true },
+                { key: 'pr_numbers', label: 'Requisition' },
+                { key: 'jwo_numbers', label: 'Job Order no.' },
                 { key: 'jo_created', label: 'Job Order' },
                 { key: 'grey_issued', label: 'Issued', num: true },
                 { key: 'grey_issue_pending', label: 'Pending issue', num: true },

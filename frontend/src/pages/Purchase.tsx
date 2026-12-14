@@ -122,9 +122,9 @@ const fmtMoney = fmtRate
 const fmt = fmtMoney
 
 const statusColor = (s: string) => {
-  if (['Approved', 'Received', 'Verified', 'Posted', 'Closed'].includes(s)) return 'bg-green-100 text-green-700'
-  if (['Draft', 'Pending Approval'].includes(s)) return 'bg-yellow-100 text-yellow-700'
-  if (s === 'Partial PO') return 'bg-orange-100 text-orange-700'
+  if (['Approved', 'Received', 'Verified', 'Posted', 'Closed', 'Completed'].includes(s)) return 'bg-green-100 text-green-700'
+  if (['Draft', 'Pending Approval', 'Issue Pending'].includes(s)) return 'bg-yellow-100 text-yellow-700'
+  if (['Partial PO', 'Partially Issued', 'Partially Received'].includes(s)) return 'bg-orange-100 text-orange-700'
   if (['PO Created', 'Sent to Supplier', 'In Process', 'Confirmed', 'Issued to Processor'].includes(s)) return 'bg-blue-100 text-blue-700'
   if (['Rejected', 'Cancelled'].includes(s)) return 'bg-red-100 text-red-700'
   return 'bg-gray-100 text-gray-600'
@@ -2373,7 +2373,7 @@ export default function Purchase() {
           <div className="flex justify-between items-center">
             <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm">
               <option value="">All</option>
-              {['Draft','Issued to Processor','In Process','Partial Received','Received','Closed','Cancelled'].map(s => <option key={s}>{s}</option>)}
+              {['Issue Pending','Partially Issued','Issued to Processor','Partially Received','Completed','Closed','Cancelled'].map(s => <option key={s}>{s}</option>)}
             </select>
             <button onClick={() => setShowJWOForm(true)} className="px-4 py-2 bg-[#002B5B] text-white rounded-lg text-sm font-medium hover:bg-blue-800">+ New JWO</button>
           </div>
@@ -2432,7 +2432,10 @@ export default function Purchase() {
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-semibold text-gray-700">{fmt(jwo.total)}</span>
-                    <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${statusColor(jwo.status)}`}>{jwo.status}</span>
+                    <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${statusColor(jwo.status === 'Draft' ? 'Issue Pending' : jwo.status)}`}>{jwo.status === 'Draft' ? 'Issue Pending' : jwo.status}</span>
+                    {jwo.expected_return_date && jwo.expected_return_date < new Date().toISOString().slice(0, 10) && !['Completed', 'Cancelled', 'Closed'].includes(jwo.status) && (
+                      <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-amber-100 text-amber-800">Delayed</span>
+                    )}
                     {/* ── Print button for JWO ── */}
                     <button onClick={e => { e.stopPropagation(); void printWithBarcode('JWO', jwo.jwo_number, async bc => {
                       const codes = jwo.lines.flatMap(l => [l.input_material, l.output_material])
@@ -2444,7 +2447,7 @@ export default function Purchase() {
                     </button>
                     <select value={jwo.status} onClick={e => e.stopPropagation()} onChange={e => updateJWOStatusMut.mutate({ id: jwo.id, status: e.target.value })}
                       className="border border-gray-200 rounded px-2 py-1 text-xs">
-                      {['Draft','Issued to Processor','In Process','Partial Received','Received','Closed','Cancelled'].map(s => <option key={s}>{s}</option>)}
+                      {['Draft','Issue Pending','Partially Issued','Issued to Processor','Partially Received','Completed','Closed','Cancelled'].map(s => <option key={s}>{s}</option>)}
                     </select>
                     <span className="text-gray-400 text-xs">{expanded === jwo.id ? '▲' : '▼'}</span>
                   </div>

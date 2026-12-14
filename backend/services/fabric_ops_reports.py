@@ -65,6 +65,27 @@ def bucket_for(days: int | None) -> str:
     return "Above 30 Days"
 
 
+_STATUS_ALIAS = {
+    "issue pending": "issue pending",
+    "partially issued": "partially issued",
+    "under processing": "issued to processor",
+    "in process": "issued to processor",
+    "issued to processor": "issued to processor",
+    "partial received": "partially received",
+    "partially received": "partially received",
+    "received": "completed",
+    "closed": "completed",
+    "complete": "completed",
+    "completed": "completed",
+    "delayed": "delayed",
+}
+
+
+def _status_matches(want: str, display: str, state: str) -> bool:
+    key = _STATUS_ALIAS.get((want or "").strip().lower(), (want or "").strip().lower())
+    return key in {(display or "").strip().lower(), (state or "").strip().lower()}
+
+
 def _like(q: str, *vals: str) -> bool:
     needle = (q or "").strip().lower()
     if not needle:
@@ -175,22 +196,72 @@ def checking_report(*, from_date: str = "", to_date: str = "", pcode: str = "", 
 
 
 def live_checked_unchecked(pcode: str = "") -> list[dict]:
-    """Current checked and unchecked metres, one row per fabric code."""
-    from . import fabric_warehouse as fw
+    """Current checked and unchecked metres from the stock tables.
 
+    This is a direct read. It does not rebuild the warehouse ledger, so the
+    Checking tab stays usable as the number of fabrics grows.
+    """
+    needle = (pcode or "").strip()
+    filt = ""
+    params: tuple = ()
+    if needle:
+        filt = " AND (fabric_code LIKE ? OR COALESCE(fabric_name,'') LIKE ?)"
+        params = (f"%{needle}%", f"%{needle}%")
+    conn = grey_db._connect()
+    try:
+        checked = _rows(
+            conn,
+            f"""SELECT fabric_code, fabric_name,
+                       COALESCE(passed_qty, checked_qty, 0) AS qty, 'printed' AS category
+                FROM printed_fabric_checked_stock
+                WHERE COALESCE(passed_qty, checked_qty, 0) > 0.001{filt}""",
+            params,
+        )
+        checked += _rows(
+            conn,
+            f"""SELECT fabric_code, fabric_name,
+                       COALESCE(passed_qty, checked_qty, 0) AS qty, 'grey' AS category
+                FROM fabric_checked_stock
+                WHERE COALESCE(passed_qty, checked_qty, 0) > 0.001{filt}""",
+            params,
+        )
+        unchecked = _rows(
+            conn,
+            f"""SELECT fabric_code, fabric_name, qty, 'printed' AS category
+                FROM printed_fabric_stock
+                WHERE status='Unchecked' AND COALESCE(qty,0) > 0.001{filt}""",
+            params,
+        )
+        unchecked += _rows(
+            conn,
+            f"""SELECT fabric_code, fabric_name, qty, 'grey' AS category
+                FROM grey_unchecked_stock
+                WHERE COALESCE(qty,0) > 0.001{filt}""",
+            params,
+        )
+    finally:
+        conn.close()
     merged: dict[str, dict] = {}
-    for cat in ("sfg", "grey"):
-        for r in fw.stock_by_pcode(pcode=pcode, stock_category=cat):
-            code = r["pcode"]
-            row = merged.setdefault(code, {
-                "fabric_code": code,
-                "fabric_name": r.get("name") or code,
-                "checked_qty": 0.0,
-                "unchecked_qty": 0.0,
-                "category": cat,
-            })
-            row["checked_qty"] = _r(row["checked_qty"] + float(r.get("checked") or 0))
-            row["unchecked_qty"] = _r(row["unchecked_qty"] + float(r.get("unchecked") or 0))
+    for r in checked:
+        code = r.get("fabric_code") or ""
+        row = merged.setdefault(code, {
+            "fabric_code": code,
+            "fabric_name": r.get("fabric_name") or code,
+            "checked_qty": 0.0,
+            "unchecked_qty": 0.0,
+            "category": r.get("category") or "",
+        })
+        row["checked_qty"] = _r(row["checked_qty"] + float(r.get("qty") or 0))
+    for r in unchecked:
+        code = r.get("fabric_code") or ""
+        row = merged.setdefault(code, {
+            "fabric_code": code,
+            "fabric_name": r.get("fabric_name") or code,
+            "checked_qty": 0.0,
+            "unchecked_qty": 0.0,
+            "category": r.get("category") or "",
+        })
+        row["unchecked_qty"] = _r(row["unchecked_qty"] + float(r.get("qty") or 0))
     return [r for r in merged.values() if r["checked_qty"] > _EPS or r["unchecked_qty"] > _EPS]
 
 
@@ -481,17 +552,21 @@ def printing_jo_lines(
             balance_issue = _r(max(0.0, required - for_job))
             pending_recv = _r(max(0.0, output - received))
             header_status = (h.get("status") or "").strip()
-            closed = header_status.lower() in ("closed", "complete", "completed")
-            if closed or (output > 0 and received + _EPS >= output):
+            # Status follows the Material Issue and the printing receipt.
+            # A manual header status does not hide a confirmed issue.
+            # Closed is a short closure and stays Completed only when the
+            # expected print is fully received; otherwise the transactions win,
+            # except a Cancelled header which is excluded before this loop.
+            if output > 0 and received + _EPS >= output:
                 state = "Completed"
             elif for_job <= _EPS:
-                state = "Issue pending"
+                state = "Issue Pending"
             elif for_job + _EPS < required:
-                state = "Partially issued"
+                state = "Partially Issued"
             elif received > _EPS:
-                state = "Partially received"
+                state = "Partially Received"
             else:
-                state = "Under processing"
+                state = "Issued to Processor"
             due = (h.get("expected_return_date") or "")[:10]
             overdue = 0
             delayed = False
@@ -504,7 +579,7 @@ def printing_jo_lines(
                 display = "Delayed"
             else:
                 display = state
-            if want and want not in (display.lower(), state.lower()):
+            if want and not _status_matches(want, display, state):
                 continue
             pending_days = _days(jwo_date, today)
             out.append({
@@ -553,10 +628,10 @@ def printing_jo_report(**kwargs) -> dict:
             "grey_balance": _r(sum(r["grey_balance"] for r in lines)),
             "printed_received": _r(sum(r["printed_received"] for r in lines)),
             "printed_pending": _r(sum(r["printed_pending"] for r in lines)),
-            "issue_pending": sum(1 for r in lines if r["state"] == "Issue pending"),
-            "partially_issued": sum(1 for r in lines if r["state"] == "Partially issued"),
-            "under_processing": sum(1 for r in lines if r["state"] == "Under processing"),
-            "partially_received": sum(1 for r in lines if r["state"] == "Partially received"),
+            "issue_pending": sum(1 for r in lines if r["state"] == "Issue Pending"),
+            "partially_issued": sum(1 for r in lines if r["state"] == "Partially Issued"),
+            "under_processing": sum(1 for r in lines if r["state"] == "Issued to Processor"),
+            "partially_received": sum(1 for r in lines if r["state"] == "Partially Received"),
             "completed": sum(1 for r in lines if r["state"] == "Completed"),
             "delayed": sum(1 for r in lines if r["delayed"]),
         },
@@ -632,6 +707,25 @@ def _printed_allocated() -> dict[tuple[str, str], float]:
     return {((r.get("so_number") or "").strip(), (r.get("fabric_code") or "").strip()): _r(r.get("qty") or 0) for r in rows}
 
 
+def _style_for_sku(items: dict[str, dict], sku: str) -> dict | None:
+    """Sales Orders are raised on a size. The fabric BOM sits on the style."""
+    code = (sku or "").strip()
+    if not code:
+        return None
+    direct = items.get(code)
+    if direct and direct.get("has_bom"):
+        return direct
+    if "-" in code:
+        parent = items.get(code.rsplit("-", 1)[0])
+        if parent and parent.get("has_bom"):
+            return parent
+    if direct:
+        named = items.get((direct.get("item_name") or "").strip())
+        if named and named.get("has_bom") and named.get("id") != direct.get("id"):
+            return named
+    return direct
+
+
 def _open_pr_by_code() -> dict[str, float]:
     conn = purchase_db._connect()
     try:
@@ -648,6 +742,31 @@ def _open_pr_by_code() -> dict[str, float]:
     finally:
         conn.close()
     return {(r.get("material_code") or "").strip(): _r(r.get("qty") or 0) for r in rows}
+
+
+def _open_pr_refs() -> dict[str, list[dict]]:
+    """Open requisitions by grey code, with the SO they were raised against."""
+    conn = purchase_db._connect()
+    try:
+        rows = _rows(
+            conn,
+            """SELECT ph.pr_number, COALESCE(ph.so_reference,'') AS so_reference,
+                      pl.material_code
+               FROM pr_lines pl
+               JOIN pr_headers ph ON ph.id = pl.pr_id
+               WHERE COALESCE(ph.status,'') NOT IN ('Rejected','Cancelled','Closed')
+                 AND TRIM(COALESCE(pl.material_code,'')) != ''""",
+        )
+    finally:
+        conn.close()
+    out: dict[str, list[dict]] = {}
+    for r in rows:
+        code = (r.get("material_code") or "").strip()
+        out.setdefault(code, []).append({
+            "pr_number": r.get("pr_number") or "",
+            "so_reference": r.get("so_reference") or "",
+        })
+    return out
 
 
 def _so_matches(so_reference: str, so_number: str) -> bool:
@@ -677,16 +796,33 @@ def grey_issue_pending(
     alloc = _printed_allocated()
     jo = printing_jo_lines()
     pr = _open_pr_by_code()
+    pr_refs = _open_pr_refs()
     try:
         orders = sales_db.get_open_orders()
     except Exception:
         orders = []
     ic = _item_conn()
     try:
-        items = {
-            r["item_code"]: r
-            for r in ic.execute("SELECT id, item_code, item_name, stock FROM items").fetchall()
-        }
+        bom_ids = {int(r[0]) for r in ic.execute("SELECT DISTINCT item_id FROM bom_headers")}
+        items: dict[str, dict] = {}
+        for r in ic.execute("SELECT id, item_code, item_name, stock FROM items"):
+            code = (r["item_code"] or "").strip()
+            if not code:
+                continue
+            items[code] = {
+                "id": int(r["id"]),
+                "item_code": code,
+                "item_name": (r["item_name"] or "").strip(),
+                "stock": float(r["stock"] or 0),
+                "has_bom": int(r["id"]) in bom_ids,
+            }
+        bom_cache: dict[int, list] = {}
+
+        def comps(item_id: int) -> list:
+            if item_id not in bom_cache:
+                bom_cache[item_id] = _components(ic, item_id)
+            return bom_cache[item_id]
+
         # printed_req / grey_per accumulated per SO + P-Code
         acc: dict[tuple[str, str], dict] = {}
         for line in orders:
@@ -699,30 +835,33 @@ def grey_issue_pending(
             if so_number and so_number.strip().lower() not in so.lower():
                 continue
             sku = (line.get("sku") or "").strip()
-            fg = items.get(sku)
+            fg = _style_for_sku(items, sku)
             if not fg:
                 continue
             remain = float(line.get("qty") or 0) - float(line.get("produced_qty") or 0)
             if remain <= _EPS:
                 continue
-            for comp in _components(ic, int(fg["id"])):
+            for comp in comps(int(fg["id"])):
                 if comp["type"] not in ("SFG", "PRINTED", "PF"):
                     continue
                 printed_req = comp["per"] * remain
-                greys = [g for g in _components(ic, int(items[comp["code"]]["id"]))] if comp["code"] in items else []
+                child = items.get(comp["code"])
+                greys = comps(int(child["id"])) if child else []
                 greys = [g for g in greys if g["type"] in ("GF", "GREY", "GREIGE")]
-                grey = max(greys, key=lambda g: g["per"]) if greys else None
+                if not greys:
+                    continue
+                grey = max(greys, key=lambda g: g["per"])
                 key = (so, comp["code"])
                 slot = acc.setdefault(key, {
                     "so_number": so,
                     "so_date": so_date,
                     "pcode": comp["code"],
                     "pcode_name": comp["name"],
-                    "grey_code": grey["code"] if grey else "",
-                    "grey_name": grey["name"] if grey else "",
+                    "grey_code": grey["code"],
+                    "grey_name": grey["name"],
                     "printed_required": 0.0,
-                    "grey_per_printed": grey["per"] if grey else 1.0,
-                    "inhouse_stock": float(grey["stock"]) if grey else 0.0,
+                    "grey_per_printed": grey["per"],
+                    "inhouse_stock": float(grey["stock"]),
                 })
                 slot["printed_required"] = _r(slot["printed_required"] + printed_req)
     finally:
@@ -778,6 +917,13 @@ def grey_issue_pending(
             "processor_advance_qty": _r(sum(a["qty"] for a in adv.get(slot["grey_code"], []))),
             "pending_days": _days(slot["so_date"]) if slot["so_date"] else "",
             "pending_pr": pr.get(slot["grey_code"], 0.0),
+            "pr_numbers": ", ".join(sorted({
+                x["pr_number"] for x in pr_refs.get(slot["grey_code"], [])
+                if x.get("pr_number") and (
+                    not (x.get("so_reference") or "").strip()
+                    or _so_matches(x.get("so_reference") or "", so)
+                )
+            })),
         })
 
     # Waterfall in-house stock so the same metres are not issuable twice.
@@ -845,10 +991,15 @@ def grey_issue_pending(
         "rows": rows,
         "summary": summary_rows,
         "totals": totals,
+        "date_scope": "sales_order_date" if (from_date or to_date) else "",
         "note": (
-            "Each Sales Order and P-Code is counted once. "
-            "Grey already issued on a Printing Job Order reduces the pending issue. "
-            "Advance grey is only what the Material Issue marked as advance. It is shown and is not deducted."
+            "Each Sales Order and P-Code is counted once, whether or not a Requisition or Job Order exists. "
+            "A size on the Sales Order uses the style BOM. "
+            "Printed fabric already allocated, and grey confirmed on the current job, are taken off. "
+            "In-house grey is applied to the oldest Sales Order first and is not used twice. "
+            "Advance grey with a processor is shown and is not deducted from the purchase requirement. "
+            "The warehouse dashboard date does not filter this report. "
+            "The date boxes on this tab filter the Sales Order date. Leave them blank to include every open order."
         ),
     }
 
