@@ -249,7 +249,7 @@ export default function HRM() {
   const [checkTitleFilter, setCheckTitleFilter] = useState('')
   const [breakPrompt, setBreakPrompt] = useState<
     | { kind: 'resp'; id: number; log_date: string; title: string; breaks: BreakInfo[] }
-    | { kind: 'task'; id: number; notes: string; title: string; breaks: BreakInfo[] }
+    | { kind: 'task'; id: number; notes: string; title: string; breaks: BreakInfo[]; outcome?: string; blocker_employee_id?: number }
     | null
   >(null)
   const [holdTask, setHoldTask] = useState<{ id: number; title: string } | null>(null)
@@ -322,6 +322,12 @@ export default function HRM() {
   const [isListening, setIsListening] = useState(false)
   const [aiParsing, setAiParsing] = useState(false)
   const [aiParsed, setAiParsed] = useState<any>(null)
+  const [speakOpen, setSpeakOpen] = useState(false)
+  const [speakKind, setSpeakKind] = useState<'' | 'task' | 'responsibility' | 'fault'>('')
+  const [speakFault, setSpeakFault] = useState({ employee_id: '' as any, title: '', issue_type: 'General', severity: 'Minor' })
+  const [faultReply, setFaultReply] = useState('')
+  const [completeOutcome, setCompleteOutcome] = useState('Done')
+  const [completeBlocker, setCompleteBlocker] = useState('')
 
   const respImportRef = useRef<HTMLInputElement>(null)
   const taskImportRef = useRef<HTMLInputElement>(null)
@@ -382,6 +388,22 @@ export default function HRM() {
     setAiParsing(false)
   }
 
+  const playBeep = () => {
+    try {
+      const Ctx = (window as any).AudioContext || (window as any).webkitAudioContext
+      if (!Ctx) return
+      const ctx = new Ctx()
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.frequency.value = 880
+      gain.gain.value = 0.05
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start()
+      osc.stop(ctx.currentTime + 0.12)
+    } catch { /* beep is optional */ }
+  }
+
   const startListening = () => {
     const SR = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition
     if (!SR) { alert('Speech recognition requires Chrome or Edge.'); return }
@@ -391,7 +413,12 @@ export default function HRM() {
     recognition.interimResults = false
     recognition.onstart = () => setIsListening(true)
     recognition.onend = () => setIsListening(false)
-    recognition.onresult = (e: any) => { const text = e.results[0][0].transcript; setVoiceText(text); parseLocally(text) }
+    recognition.onresult = (e: any) => {
+      const text = e.results[0][0].transcript
+      setVoiceText(text)
+      if (speakKind === 'fault') setSpeakFault(f => ({ ...f, title: text }))
+      else parseLocally(text)
+    }
     recognition.onerror = () => setIsListening(false)
     recognition.start()
   }
@@ -461,7 +488,7 @@ export default function HRM() {
       if (issueQ.trim()) p.set('q', issueQ.trim())
       return api.get(`/hrm/issues?${p.toString()}`).then(r => r.data)
     },
-    enabled: tab === 'issues',
+    enabled: tab === 'issues' || (tab === 'reports' && reportsSubTab === 'faults'),
   })
   const { data: issueUsers = [] } = useQuery({
     queryKey: ['hrm-issue-users', issueEmpSearch || issueCauseSearch],
@@ -475,10 +502,22 @@ export default function HRM() {
     queryFn: () => api.get('/hrm/issues/users', { params: { limit: 200 } }).then(r => r.data),
     enabled: tab === 'issues',
   })
+  const appraisalTarget = (tab === 'reports' && reportsSubTab === 'appraisal')
+    ? (reportsEmp || (scopeLevel === 'self' ? scope?.employee_id : ''))
+    : appraisalEmp
   const { data: appraisalData } = useQuery({
-    queryKey: ['hrm-appraisal', appraisalEmp, appraisalFrom, appraisalTo],
-    queryFn: () => api.get(`/hrm/appraisal/${appraisalEmp}?from_date=${appraisalFrom}&to_date=${appraisalTo}`).then(r => r.data),
-    enabled: !!appraisalEmp,
+    queryKey: ['hrm-appraisal', appraisalTarget, fromDate, toDate, appraisalFrom, appraisalTo],
+    queryFn: () => {
+      const from = tab === 'reports' ? fromDate : appraisalFrom
+      const to = tab === 'reports' ? toDate : appraisalTo
+      return api.get(`/hrm/appraisal/${appraisalTarget}?from_date=${from}&to_date=${to}`).then(r => r.data)
+    },
+    enabled: !!appraisalTarget && (tab === 'appraisal' || (tab === 'reports' && reportsSubTab === 'appraisal')),
+  })
+  const { data: myPendingFaults = [] } = useQuery({
+    queryKey: ['hrm-my-faults', scope?.employee_id],
+    queryFn: () => api.get(`/hrm/issues?employee_id=${scope?.employee_id}&status=Pending`).then(r => r.data),
+    enabled: !!scope?.employee_id,
   })
   const { data: dayCheck, isFetching: dayCheckLoading } = useQuery({
     queryKey: ['hrm-employee-check', checkEmp, checkDate],
@@ -686,6 +725,7 @@ export default function HRM() {
   })
   const invalidateIssues = () => {
     qc.invalidateQueries({ queryKey: ['hrm-issues'] })
+    qc.invalidateQueries({ queryKey: ['hrm-my-faults'] })
     qc.invalidateQueries({ queryKey: ['hrm-appraisal'] })
     qc.invalidateQueries({ queryKey: ['hrm-perf'] })
   }
@@ -869,13 +909,13 @@ export default function HRM() {
     onError: (err: any) => alert(err?.response?.data?.detail || 'Could not resume task'),
   })
   const completeOneTimeTaskMut = useMutation({
-    mutationFn: ({ id, notes, break_decision }: { id: number; notes: string; title?: string; break_decision?: 'count' | 'deduct' }) =>
-      api.post(`/hrm/one-time-tasks/${id}/complete`, { notes, break_decision }),
+    mutationFn: ({ id, notes, break_decision, outcome, blocker_employee_id }: { id: number; notes: string; title?: string; break_decision?: 'count' | 'deduct'; outcome?: string; blocker_employee_id?: number }) =>
+      api.post(`/hrm/one-time-tasks/${id}/complete`, { notes, break_decision, outcome: outcome || 'Done', blocker_employee_id }),
     onSuccess: (res, vars) => {
       setCompleteModal(null)
       setCompleteNotes('')
       if (res.data?.needs_break_confirmation) {
-        setBreakPrompt({ kind: 'task', id: vars.id, notes: vars.notes, title: vars.title || '', breaks: res.data.breaks || [] })
+        setBreakPrompt({ kind: 'task', id: vars.id, notes: vars.notes, title: vars.title || '', breaks: res.data.breaks || [], outcome: vars.outcome, blocker_employee_id: vars.blocker_employee_id })
         return
       }
       setBreakPrompt(null)
@@ -1103,6 +1143,13 @@ export default function HRM() {
       setBlockedForm({ blocker_employee_id: '', blocker_reason: '', marked_by: '' })
       return
     }
+    if (status === 'Missed') {
+      const reason = window.prompt('Reason for Missed (required)')
+      if (reason == null) return
+      if (!reason.trim()) { alert('A reason is required for Missed'); return }
+      markTaskMut.mutate({ responsibility_id: respId, log_date: logDate, status, remarks: reason.trim() })
+      return
+    }
     markTaskMut.mutate({ responsibility_id: respId, log_date: logDate, status })
   }
 
@@ -1299,7 +1346,19 @@ export default function HRM() {
           </div>
         )}
         {i.approval_status === 'Pending' && isAssignee && (
-          <p className="text-[10px] text-indigo-700 mt-1">Awaiting approval from {i.linked_to_employee_name || 'linked person'}</p>
+          <p className="text-[10px] text-indigo-700 mt-1">Awaiting approval from {i.linked_to_employee_name || 'the person who assigned this'}</p>
+        )}
+        {i.approval_status === 'Clarification' && isAssignee && (
+          <div className="mt-1 space-y-1">
+            <p className="text-[10px] text-amber-800">Clarification asked. {i.remarks}</p>
+            <button type="button" className="text-[10px] px-2 py-0.5 bg-amber-600 text-white rounded" onClick={() => {
+              const reply = window.prompt('Your reply')
+              if (!reply || !reply.trim() || !i.task_log_id) return
+              api.post(`/hrm/tasks/logs/${i.task_log_id}/clarification-reply`, { resolution: reply.trim() })
+                .then(() => { invalidateDwr(); qc.invalidateQueries({ queryKey: ['hrm-pending-approvals'] }) })
+                .catch((err: any) => alert(err?.response?.data?.detail || 'Could not send the reply'))
+            }}>Send reply</button>
+          </div>
         )}
         {canMark && (
           <select
@@ -1332,8 +1391,7 @@ export default function HRM() {
     ['tasks', `✅ ${t(lang, 'tasks')}`],
     ['hierarchy', `🏛 ${t(lang, 'hierarchy')}`],
     ['hod', `🏢 ${t(lang, 'hod')}`],
-    ['issues', `⚠️ ${t(lang, 'issues')}`],
-    ['appraisal', `📁 ${t(lang, 'appraisal')}`],
+    ['issues', `⚠️ Faults`],
     ['performance', `📈 ${t(lang, 'performance')}`],
     ['reports', `📑 Reports`],
   ]
@@ -1353,7 +1411,7 @@ export default function HRM() {
       tabs = tabs.filter(([k]) => k !== 'hierarchy')
     }
     if (scopeLevel === 'self') {
-      tabs = tabs.filter(([k]) => ['check', 'approvals', 'tracker', 'responsibilities', 'tasks', 'issues', 'appraisal', 'reports'].includes(k) || (canViewDashboard && k === 'dashboard'))
+      tabs = tabs.filter(([k]) => ['check', 'approvals', 'tracker', 'responsibilities', 'tasks', 'issues', 'reports'].includes(k) || (canViewDashboard && k === 'dashboard'))
       // Employees never see dashboard (canViewDashboard false for Employee)
       tabs = tabs.filter(([k]) => k !== 'dashboard')
     }
@@ -1599,14 +1657,51 @@ export default function HRM() {
           <div className="bg-gradient-to-r from-[#002B5B] to-blue-700 rounded-xl p-4 text-white">
             <div className="flex items-center justify-between mb-3">
               <div>
-                <h3 className="font-bold">🎙️ Assign by voice</h3>
-                <p className="text-blue-200 text-xs mt-0.5">Responsibility: &quot;Vikash will enter delivery dates daily&quot; · Task: &quot;Complete warehouse audit by Friday&quot;</p>
+                <h3 className="font-bold">🎙️ Speak</h3>
+                <p className="text-blue-200 text-xs mt-0.5">Choose what to record. Fill the fields yourself, or speak the details after the form opens. Nothing is saved until you confirm.</p>
               </div>
-              <button onClick={startListening} disabled={isListening || aiParsing}
-                className={`px-4 py-2 rounded-xl font-bold text-sm ${isListening ? 'bg-red-500 animate-pulse' : aiParsing ? 'bg-yellow-500' : 'bg-white text-[#002B5B] hover:bg-blue-50'} disabled:cursor-wait`}>
-                {isListening ? '🔴 Listening…' : aiParsing ? '⏳ Parsing…' : '🎙️ Speak'}
+              <button type="button" onClick={() => { setSpeakOpen(true); setSpeakKind('') }}
+                className="px-4 py-2 rounded-xl font-bold text-sm bg-white text-[#002B5B] hover:bg-blue-50">
+                🎙️ Speak
               </button>
             </div>
+            {speakOpen && (
+              <div className="flex flex-wrap gap-2 mb-3">
+                <button type="button" className="px-3 py-1.5 rounded-lg bg-white text-[#002B5B] text-xs font-semibold" onClick={() => { playBeep(); setSpeakKind('task'); setQuickResp(f => ({ ...f, mode: 'task' })); setShowQuickResp(true) }}>Assign Task</button>
+                <button type="button" className="px-3 py-1.5 rounded-lg bg-white text-[#002B5B] text-xs font-semibold" onClick={() => { playBeep(); setSpeakKind('responsibility'); setQuickResp(f => ({ ...f, mode: 'responsibility' })); setShowQuickResp(true) }}>Assign Responsibility</button>
+                <button type="button" className="px-3 py-1.5 rounded-lg bg-white text-[#002B5B] text-xs font-semibold" onClick={() => { playBeep(); setSpeakKind('fault'); setShowQuickResp(false); setSpeakFault({ employee_id: '', title: '', issue_type: 'General', severity: 'Minor' }) }}>Raise Fault</button>
+              </div>
+            )}
+            {speakKind === 'fault' && (
+              <div className="bg-white rounded-lg p-3 text-gray-800 text-sm space-y-2 mb-2">
+                <p className="text-xs font-semibold text-[#002B5B]">Raise Fault</p>
+                <div className="grid grid-cols-2 gap-2">
+                  <select value={speakFault.employee_id} onChange={e => setSpeakFault(f => ({ ...f, employee_id: e.target.value }))} className="border rounded px-2 py-1 text-xs">
+                    <option value="">Employee</option>
+                    {(allEmps as any[]).map((e: any) => <option key={e.id} value={e.id}>{e.name}</option>)}
+                  </select>
+                  <input value={speakFault.title} onChange={e => setSpeakFault(f => ({ ...f, title: e.target.value }))} placeholder="Fault" className="border rounded px-2 py-1 text-xs" />
+                  <select value={speakFault.issue_type} onChange={e => setSpeakFault(f => ({ ...f, issue_type: e.target.value }))} className="border rounded px-2 py-1 text-xs">
+                    {ISSUE_TYPES.map(t => <option key={t}>{t}</option>)}
+                  </select>
+                  <select value={speakFault.severity} onChange={e => setSpeakFault(f => ({ ...f, severity: e.target.value }))} className="border rounded px-2 py-1 text-xs">
+                    {['Minor', 'Moderate', 'Major'].map(s => <option key={s}>{s}</option>)}
+                  </select>
+                </div>
+                <div className="flex gap-2">
+                  <button type="button" className="px-2 py-1 border rounded text-xs" onClick={startListening}>{isListening ? 'Listening…' : aiParsing ? 'Reading…' : 'Speak details'}</button>
+                  <button type="button" disabled={!speakFault.employee_id || !speakFault.title || createIssueMut.isPending}
+                    className="px-2 py-1 bg-red-600 text-white rounded text-xs disabled:opacity-50"
+                    onClick={() => createIssueMut.mutate({
+                      employee_id: +speakFault.employee_id,
+                      title: speakFault.title,
+                      issue_type: speakFault.issue_type,
+                      severity: speakFault.severity,
+                      status: 'Pending',
+                    })}>Record</button>
+                </div>
+              </div>
+            )}
             {voiceText && (
               <div className="bg-white/10 rounded-lg px-3 py-2 text-sm mb-2">
                 <p className="text-blue-200 text-xs">Heard:</p>
@@ -1644,7 +1739,10 @@ export default function HRM() {
           {/* Quick form */}
           {canAssignTasks && showQuickResp && (
             <div className="bg-white rounded-xl border p-4 space-y-3">
-              <h3 className="font-semibold text-gray-700">Assignment Details</h3>
+              <div className="flex items-center justify-between">
+                <h3 className="font-semibold text-gray-700">Assignment Details</h3>
+                <button type="button" className="text-xs px-2 py-1 border rounded" onClick={startListening}>{isListening ? 'Listening…' : 'Speak details'}</button>
+              </div>
               <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
                 <div><label className="text-xs text-gray-500">Item Type *</label>
                   <select value={quickResp.mode} onChange={e => setQuickResp(f => ({ ...f, mode: e.target.value as 'responsibility' | 'task' }))}
@@ -2164,14 +2262,17 @@ export default function HRM() {
                           </>
                         ) : (
                           <>
-                            <label className="text-[10px] text-gray-500">Achieved %
-                              <input type="number" min={1} max={100} value={inboxPct[rowKey] ?? ''} onChange={e => setInboxPct(prev => ({ ...prev, [rowKey]: e.target.value }))} className="ml-1 w-16 border rounded px-1 py-1 text-xs" />
-                            </label>
+                            {String(p.status) !== 'N/A' && String(p.completion_status || '') !== 'N/A' && (
+                              <label className="text-[10px] text-gray-500">Achieved %
+                                <input type="number" min={0} max={100} value={inboxPct[rowKey] ?? ''} onChange={e => setInboxPct(prev => ({ ...prev, [rowKey]: e.target.value }))} className="ml-1 w-16 border rounded px-1 py-1 text-xs" />
+                              </label>
+                            )}
                             <button type="button" className="text-xs px-2 py-1 bg-green-700 text-white rounded" onClick={() => {
-                              const n = achievedPctOrNull(inboxPct[rowKey])
-                              if (n == null) return
-                              if (isOneTime) approveOneTimeTaskMut.mutate({ id: p.task_id, notes: '', achievement_pct: n })
-                              else approveLogMut.mutate({ id: p.task_log_id, action: 'Approved', achievement_pct: n })
+                              const na = String(p.status) === 'N/A' || String(p.completion_status || '') === 'N/A'
+                              const n = na ? 0 : achievedPctOrNull(inboxPct[rowKey])
+                              if (!na && n == null) return
+                              if (isOneTime) approveOneTimeTaskMut.mutate({ id: p.task_id, notes: '', achievement_pct: na ? 0 : (n as number) })
+                              else approveLogMut.mutate({ id: p.task_log_id, action: 'Approved', ...(na || n == null ? {} : { achievement_pct: n }) })
                             }}>Approve</button>
                             <button type="button" className="text-xs px-2 py-1 bg-red-700 text-white rounded" onClick={() => {
                               const reason = window.prompt('Rejection reason (required)')
@@ -2180,6 +2281,13 @@ export default function HRM() {
                               if (isOneTime) rejectOneTimeTaskMut.mutate({ id: p.task_id, notes: String(reason).trim() })
                               else approveLogMut.mutate({ id: p.task_log_id, action: 'Cancelled', notes: String(reason).trim() })
                             }}>Reject</button>
+                            {!isOneTime && (
+                              <button type="button" className="text-xs px-2 py-1 border border-amber-600 text-amber-800 rounded" onClick={() => {
+                                const q = window.prompt('Question for the employee')
+                                if (!q || !q.trim()) return
+                                approveLogMut.mutate({ id: p.task_log_id, action: 'Clarification', notes: q.trim() })
+                              }}>Request Clarification</button>
+                            )}
                           </>
                         )}
                       </div>
@@ -2343,7 +2451,7 @@ export default function HRM() {
                               <button onClick={() => { if (window.confirm(`Delete employee ${e.name} (${e.emp_code})?`)) deleteEmpMut.mutate(e.id) }} className="text-xs text-red-600">🗑️</button>
                             )}
                             <button onClick={() => { setCheckEmp(e.id); setCheckDate(today()); setTab('check') }} className="text-xs text-teal-700">🔎 Check</button>
-                            <button onClick={() => { setAppraisalEmp(e.id); setTab('appraisal') }} className="text-xs text-purple-600">📁 Appraisal</button>
+                            <button onClick={() => { setAppraisalEmp(e.id); setReportsEmp(e.id); setTab('reports'); setReportsSubTab('appraisal') }} className="text-xs text-purple-600">📁 Appraisal</button>
                           </div>
                         </td>
                       </>
@@ -3218,13 +3326,13 @@ export default function HRM() {
                 className="border rounded-lg px-3 py-1.5 text-sm min-w-[12rem]"
               />
             </div>
-            <button onClick={() => setShowIssueForm(true)} className="px-4 py-2 bg-red-600 text-white rounded-lg text-sm font-medium">+ Record Issue</button>
+            <button onClick={() => { setIssueForm(f => ({ ...f, status: 'Pending' })); setShowIssueForm(true) }} className="px-4 py-2 bg-red-600 text-white rounded-lg text-sm font-medium">+ Record Fault</button>
           </div>
 
           {(showIssueForm || editIssue) && (
             <div className="bg-white rounded-xl border p-4 space-y-3">
               <div className="flex justify-between items-center">
-                <h3 className="font-semibold text-gray-700">{editIssue ? `✏️ Edit Issue #${editIssue.id}` : '⚠️ Record Issue / Problem'}</h3>
+                <h3 className="font-semibold text-gray-700">{editIssue ? `✏️ Edit Fault #${editIssue.id}` : '⚠️ Record Fault'}</h3>
                 <button type="button" onClick={() => { setShowIssueForm(false); setEditIssue(null); stopIssueVoice() }} className="text-gray-400 text-sm">Close</button>
               </div>
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -3391,7 +3499,7 @@ export default function HRM() {
                         description: f.description,
                         issue_type: f.issue_type,
                         severity: f.severity,
-                        status: f.status || 'Open',
+                        status: 'Pending',
                       }
                       if (String(f.subject_user_id).startsWith('emp:')) {
                         payload.employee_id = +String(f.subject_user_id).replace('emp:', '')
@@ -3409,7 +3517,7 @@ export default function HRM() {
                     }
                     className="px-4 py-2 bg-red-600 text-white rounded-lg text-sm disabled:opacity-50"
                   >
-                    Record Issue
+                    Record
                   </button>
                 ) : canEditIssues ? (
                   <button
@@ -3497,10 +3605,23 @@ export default function HRM() {
                             <button type="button" onClick={() => statusIssueMut.mutate({ id: issue.id, status: 'Open' })}
                               className="text-xs px-2 py-0.5 rounded bg-blue-100 text-blue-800">Reopen</button>
                           )}
-                          {canChangeIssueStatus && st !== 'Cancel' && st !== 'Resolve' && (
+                          {(st === 'Pending' || st === 'Disputed' || st === 'Open') && Number(issue.employee_id) === Number(scope?.employee_id) && (
+                            <>
+                              <button type="button" className="text-xs px-2 py-0.5 rounded bg-green-700 text-white" onClick={() => {
+                                const reason = window.prompt('Accept fault. Reason is optional — leave blank to accept.') ?? ''
+                                api.post(`/hrm/issues/${issue.id}/accept`, { resolution: reason }).then(() => invalidateIssues()).catch((e: any) => alert(e?.response?.data?.detail || 'Could not accept'))
+                              }}>Accept</button>
+                              <button type="button" className="text-xs px-2 py-0.5 rounded bg-amber-600 text-white" onClick={() => {
+                                const reply = window.prompt('Dispute — your reply goes to the person who recorded this')
+                                if (!reply || !reply.trim()) return
+                                api.post(`/hrm/issues/${issue.id}/dispute`, { resolution: reply.trim() }).then(() => invalidateIssues()).catch((e: any) => alert(e?.response?.data?.detail || 'Could not dispute'))
+                              }}>Dispute</button>
+                            </>
+                          )}
+                          {(canChangeIssueStatus || String(issue.recorded_by || '') === String(authUser?.full_name || authUser?.username || '')) && st !== 'Cancel' && st !== 'Resolve' && st !== 'Accepted' && (
                             <button type="button" onClick={() => {
-                              if (confirm('Cancel this issue?')) statusIssueMut.mutate({ id: issue.id, status: 'Cancel' })
-                            }} className="text-xs px-2 py-0.5 rounded bg-red-50 text-red-700">Cancel</button>
+                              if (confirm('Cancel this fault? It stays in Work Tracker history and is not counted.')) statusIssueMut.mutate({ id: issue.id, status: 'Cancel' })
+                            }} className="text-xs px-2 py-0.5 rounded bg-red-50 text-red-700">Cancel Fault</button>
                           )}
                         </div>
                       </td>
@@ -3729,6 +3850,8 @@ export default function HRM() {
               <p className="font-semibold text-gray-700 mb-2">Faults</p>
               <p className="text-xs text-gray-500 mb-3">Issues and blocks recorded for the selected people. Open the Issues tab to update a fault.</p>
               {(issues as any[]).filter((i: any) => {
+                const st = String(i.status || '')
+                if (!['Open', 'Resolve', 'Resolved', 'Accepted'].includes(st)) return false
                 const day = String(i.issue_date || i.created_at || '').slice(0, 10)
                 if (day && (day < fromDate || day > toDate)) return false
                 if (reportEmpId && Number(i.employee_id) !== Number(reportEmpId)) return false
@@ -3742,7 +3865,37 @@ export default function HRM() {
             </div>
           )}
           {reportsSubTab === 'appraisal' && (
-            <p className="text-sm text-gray-600">Open an employee from Responsibilities & Tasks and use Full Appraisal, or pick Appraisal in the left menu. The date range above is the appraisal period.</p>
+            <div className="bg-white rounded-xl border p-4 text-sm space-y-3">
+              <p className="font-semibold text-gray-800">Appraisal {appraisalData?.employee?.name ? `· ${appraisalData.employee.name}` : ''}</p>
+              <p className="text-xs text-gray-500">Uses the employee and dates selected above. Contribution = Appraisal Weightage × Achieved ÷ 100.</p>
+              {!reportEmpId && <p className="text-xs text-amber-700">Select one employee to see the appraisal.</p>}
+              {appraisalData?.appraisal_rows && (
+                <table className="w-full text-xs">
+                  <thead className="bg-gray-50 text-gray-500">
+                    <tr>
+                      <th className="text-left px-2 py-1">Category</th>
+                      <th className="text-right px-2 py-1">Appraisal Weightage %</th>
+                      <th className="text-right px-2 py-1">Achieved %</th>
+                      <th className="text-right px-2 py-1">Final Contribution %</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {appraisalData.appraisal_rows.map((row: any) => (
+                      <tr key={row.category} className="border-t">
+                        <td className="px-2 py-1">{row.category}</td>
+                        <td className="px-2 py-1 text-right">{row.appraisal_weightage_pct}</td>
+                        <td className="px-2 py-1 text-right">{row.achieved_pct}</td>
+                        <td className="px-2 py-1 text-right">{row.final_contribution_pct}</td>
+                      </tr>
+                    ))}
+                    <tr className="border-t font-semibold">
+                      <td className="px-2 py-1" colSpan={3}>Total Appraisal %</td>
+                      <td className="px-2 py-1 text-right">{appraisalData.total_appraisal_pct}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              )}
+            </div>
           )}
 
           {reportsSubTab === 'tasks' && (
@@ -3795,9 +3948,8 @@ export default function HRM() {
         <div className="space-y-4">
           <div className="bg-blue-50 border border-blue-100 rounded-xl p-3 text-xs text-blue-950 space-y-1">
             <p className="font-semibold text-blue-900">How the performance % is calculated</p>
-            <p><b>Responsibilities:</b> After Linked Person / HOD approval, the Completion % they enter (1–100) is that day’s score for the item. Rejected / Missed = 0. Partial without a % uses 50%. Average of scored items in the date range = Responsibility performance.</p>
-            <p><b>One-time tasks:</b> Approved on time count fully; approved late count at 60%; rejected and overdue reduce the score.</p>
-            <p><b>Combined:</b> If the person has both, overall ≈ 70% responsibilities + 30% one-time tasks. Open Full Appraisal for the detailed breakdown.</p>
+            <p><b>Responsibilities only.</b> Each row is Weightage % × Verified Achieved % = Contribution. Approved N/A is left out. Rejected N/A counts as a miss. A verified Missed uses the Achieved % entered on approval.</p>
+            <p>Tasks are on the Tasks Performance tab. The combined appraisal is on the Appraisal tab.</p>
           </div>
           <div className="space-y-3">
             {(perfData as any[]).map((p: any, i: number) => (
@@ -3810,12 +3962,27 @@ export default function HRM() {
                       <span className="text-green-600">✅ Done: {p.done_tasks}</span>
                       <span className="text-red-500">❌ Missed: {p.missed_tasks}</span>
                       <span className="text-purple-600">🔴 Blocked: {p.blocked_tasks}</span>
-                      {p.one_time_summary?.total > 0 && (
-                        <>
-                          <span className="text-green-700">✅ Tasks on time: {p.one_time_summary.approved_on_time}</span>
-                          <span className="text-red-600">⏳ Overdue/Pending: {(p.one_time_summary.overdue || 0) + (p.one_time_summary.pending || 0)}</span>
-                          {p.one_time_summary.rejected > 0 && <span className="text-red-700">↩ Rejected: {p.one_time_summary.rejected}</span>}
-                        </>
+                      {Array.isArray(p.responsibility_lines) && p.responsibility_lines.length > 0 && (
+                        <table className="mt-2 w-full text-[11px] border">
+                          <thead className="bg-gray-50 text-gray-500">
+                            <tr>
+                              <th className="text-left px-2 py-1">Responsibility</th>
+                              <th className="text-right px-2 py-1">Weightage %</th>
+                              <th className="text-right px-2 py-1">Verified Achieved %</th>
+                              <th className="text-right px-2 py-1">Contribution</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {p.responsibility_lines.map((line: any) => (
+                              <tr key={line.responsibility_id} className="border-t">
+                                <td className="px-2 py-1">{line.title}</td>
+                                <td className="px-2 py-1 text-right">{line.weightage_pct}</td>
+                                <td className="px-2 py-1 text-right">{line.verified_achieved_pct}</td>
+                                <td className="px-2 py-1 text-right">{line.contribution_pct}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       )}
                       {p.issues_total > 0 && <span className="text-amber-600">⚠️ Issues: {p.issues_total} ({p.issues_major} major)</span>}
                       {p.blockers_caused > 0 && <span className="text-purple-700">🔴 Caused blocks: {p.blockers_caused}</span>}
@@ -3824,7 +3991,7 @@ export default function HRM() {
                   <div className="text-right">
                     <p className={`text-2xl font-bold ${(p.responsibility_performance_pct ?? 0) >= 80 ? 'text-green-600' : (p.responsibility_performance_pct ?? 0) >= 50 ? 'text-amber-600' : 'text-red-600'}`}>{p.responsibility_performance_pct ?? 0}%</p>
                     <p className="text-[10px] text-gray-400">Responsibilities</p>
-                    <button onClick={() => { setAppraisalEmp(p.employee_id); setTab('appraisal') }} className="text-xs text-blue-600 underline">📁 Full Appraisal</button>
+                    <button onClick={() => { setAppraisalEmp(p.employee_id); setReportsEmp(p.employee_id); setReportsSubTab('appraisal') }} className="text-xs text-blue-600 underline">Appraisal</button>
                   </div>
                 </div>
                 <div className="h-2 bg-gray-100 rounded-full overflow-hidden">
@@ -3843,15 +4010,37 @@ export default function HRM() {
       {completeModal && (
         <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-4">
-            <h3 className="font-semibold text-amber-700">✓ Mark task complete</h3>
+            <h3 className="font-semibold text-amber-700">✓ Complete task</h3>
             <p className="text-sm text-gray-600">{completeModal.title}</p>
             <div>
-              <label className="text-xs text-gray-500">Completion notes (optional)</label>
+              <label className="text-xs text-gray-500">Status *</label>
+              <select value={completeOutcome} onChange={e => setCompleteOutcome(e.target.value)} className="w-full border rounded px-2 py-1.5 text-sm mt-1">
+                {TASK_LOG_STATUSES.map(st => <option key={st}>{st}</option>)}
+              </select>
+            </div>
+            {completeOutcome === 'Blocked' && (
+              <div>
+                <label className="text-xs text-gray-500">Blocker employee *</label>
+                <select value={completeBlocker} onChange={e => setCompleteBlocker(e.target.value)} className="w-full border rounded px-2 py-1.5 text-sm mt-1">
+                  <option value="">Select</option>
+                  {(blockerChoices as any[]).map((e: any) => <option key={e.id} value={e.id}>{e.name}</option>)}
+                </select>
+              </div>
+            )}
+            <div>
+              <label className="text-xs text-gray-500">{completeOutcome === 'Missed' || completeOutcome === 'Blocked' ? 'Reason *' : 'Notes (optional)'}</label>
               <textarea value={completeNotes} onChange={e => setCompleteNotes(e.target.value)} rows={3}
                 className="w-full border rounded px-2 py-1.5 text-sm mt-1" placeholder="What was done?" />
             </div>
             <div className="flex gap-2">
-              <button onClick={() => completeOneTimeTaskMut.mutate({ id: completeModal.id, notes: completeNotes, title: completeModal.title })}
+              <button onClick={() => {
+                if ((completeOutcome === 'Missed' || completeOutcome === 'Blocked') && !completeNotes.trim()) { alert('A reason is required'); return }
+                if (completeOutcome === 'Blocked' && !completeBlocker) { alert('Select the blocker employee'); return }
+                completeOneTimeTaskMut.mutate({
+                  id: completeModal.id, notes: completeNotes, title: completeModal.title,
+                  outcome: completeOutcome, blocker_employee_id: completeBlocker ? +completeBlocker : undefined,
+                })
+              }}
                 disabled={completeOneTimeTaskMut.isPending}
                 className="flex-1 py-2 bg-amber-500 text-white rounded-lg text-sm disabled:opacity-50">
                 {completeOneTimeTaskMut.isPending ? 'Saving…' : 'Submit for approval'}
@@ -3872,7 +4061,7 @@ export default function HRM() {
             if (breakPrompt.kind === 'resp') {
               endRespMut.mutate({ id: breakPrompt.id, log_date: breakPrompt.log_date, title: breakPrompt.title, break_decision: decision })
             } else {
-              completeOneTimeTaskMut.mutate({ id: breakPrompt.id, notes: breakPrompt.notes, title: breakPrompt.title, break_decision: decision })
+              completeOneTimeTaskMut.mutate({ id: breakPrompt.id, notes: breakPrompt.notes, title: breakPrompt.title, break_decision: decision, outcome: breakPrompt.outcome, blocker_employee_id: breakPrompt.blocker_employee_id })
             }
           }}
         />
@@ -4000,6 +4189,37 @@ export default function HRM() {
           </div>
         </div>
       )}
+
+      {Array.isArray(myPendingFaults) && myPendingFaults.length > 0 && (() => {
+        const fault = myPendingFaults[0]
+        return (
+          <div className="fixed inset-0 bg-black/50 z-[60] flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 space-y-3">
+              <h3 className="font-semibold text-red-700">Fault recorded for you</h3>
+              <p className="text-sm"><b>Fault:</b> {fault.title}</p>
+              <p className="text-xs text-gray-600"><b>Type:</b> {fault.issue_type || '—'} · <b>Severity:</b> {fault.severity || '—'}</p>
+              <p className="text-xs text-gray-600"><b>Recorded by:</b> {fault.recorded_by || '—'}</p>
+              {fault.description && <p className="text-xs text-gray-600">{fault.description}</p>}
+              <button type="button" className="text-xs text-indigo-700 underline" onClick={() => openIssueHistory(fault.id)}>View History</button>
+              {showHistoryId === fault.id && (
+                <ul className="text-[11px] max-h-32 overflow-auto border rounded p-2">
+                  {issueHistory.map((h: any) => <li key={h.id}>{h.created_at} · {h.action} · {h.new_value}</li>)}
+                </ul>
+              )}
+              <textarea value={faultReply} onChange={e => setFaultReply(e.target.value)} rows={2} placeholder="Reason or reply (optional to accept, required to dispute)" className="w-full border rounded px-2 py-1 text-sm" />
+              <div className="flex gap-2">
+                <button type="button" className="flex-1 py-2 bg-green-700 text-white rounded text-sm" onClick={() => {
+                  api.post(`/hrm/issues/${fault.id}/accept`, { resolution: faultReply }).then(() => { setFaultReply(''); invalidateIssues() }).catch((e: any) => alert(e?.response?.data?.detail || 'Could not accept'))
+                }}>Yes — Accept Fault</button>
+                <button type="button" className="flex-1 py-2 bg-amber-600 text-white rounded text-sm" onClick={() => {
+                  if (!faultReply.trim()) { alert('Enter your reply to dispute'); return }
+                  api.post(`/hrm/issues/${fault.id}/dispute`, { resolution: faultReply.trim() }).then(() => { setFaultReply(''); invalidateIssues() }).catch((e: any) => alert(e?.response?.data?.detail || 'Could not dispute'))
+                }}>No — Dispute Fault</button>
+              </div>
+            </div>
+          </div>
+        )
+      })()}
     </div>
   )
 }

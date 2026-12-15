@@ -26,6 +26,9 @@ from ..db.hrm_db import (
     delete_responsibility,
     mark_task,
     approve_task_log,
+    reply_task_clarification,
+    accept_fault,
+    dispute_fault,
     reassign_mandatory_for_day,
     reassign_mandatory_for_range,
     mark_reassignment_clone,
@@ -320,7 +323,7 @@ class ResponsibilityUpdate(BaseModel):
 
 
 class TaskApproveIn(BaseModel):
-    action: str = "Approved"  # Approved | Cancelled
+    action: str = "Approved"  # Approved | Cancelled | Clarification
     notes: Optional[str] = ""
     approved_by: Optional[str] = ""
     achievement_pct: Optional[int] = None
@@ -530,6 +533,8 @@ class ExtendDeadlineIn(BaseModel):
 class OneTimeTaskNotesIn(BaseModel):
     notes: Optional[str] = ""
     break_decision: Optional[str] = None  # count | deduct
+    outcome: Optional[str] = "Done"  # Done | Partial | N/A | Missed | Blocked
+    blocker_employee_id: Optional[int] = None
 
 
 class OneTimeTaskApprovalIn(BaseModel):
@@ -922,6 +927,8 @@ def post_mark_task(body: TaskMarkIn, request: Request):
         raise HTTPException(400, "Invalid status")
     if ok == "timer_required":
         raise HTTPException(400, "Please record working time before marking Done or Partial.")
+    if ok == "reason_required":
+        raise HTTPException(400, "A reason is required for Missed")
     raise HTTPException(404, "Responsibility not found")
 
 
@@ -1126,13 +1133,15 @@ def post_approve_task_log(log_id: int, body: TaskApproveIn, request: Request):
     _, name = _recorder_from_request(request)
     action = body.action or "Approved"
     notes = (body.notes or "").strip()
-    if action == "Approved":
-        if body.achievement_pct is None or not 0 <= body.achievement_pct <= 100:
+    if action == "Approved" and body.achievement_pct is not None:
+        if not 0 <= body.achievement_pct <= 100:
             raise HTTPException(400, "Enter achieved % from 0 to 100")
-    else:
-        # Reject / Cancel: reason required; achieved % is not.
+    elif action in ("Cancelled", "Clarification"):
+        # Reject and clarification need a reason. Achieved % is not asked.
         if not notes:
-            raise HTTPException(400, "Enter a rejection reason")
+            raise HTTPException(400, "Enter a reason")
+    elif action != "Approved":
+        raise HTTPException(400, "action must be Approved, Cancelled, or Clarification")
     ok = approve_task_log(
         log_id,
         actor=body.approved_by or name,
@@ -1154,9 +1163,11 @@ def post_approve_task_log(log_id: int, body: TaskApproveIn, request: Request):
         # Legacy path — approve_task_log no longer returns window_closed.
         raise HTTPException(409, "This verification request can no longer be updated")
     if ok == "invalid_action":
-        raise HTTPException(400, "action must be Approved or Cancelled")
-    if ok == "bad_pct":
+        raise HTTPException(400, "action must be Approved, Cancelled, or Clarification")
+    if ok in ("bad_pct", "pct_required"):
         raise HTTPException(400, "Enter achieved % from 0 to 100")
+    if ok == "reason_required":
+        raise HTTPException(400, "Enter a reason")
     raise HTTPException(404, "Task log not found")
 
 
@@ -1681,15 +1692,22 @@ def patch_issue(issue_id: int, body: IssueUpdateIn, request: Request):
 @router.patch("/issues/{issue_id}/status")
 def patch_issue_status(issue_id: int, body: IssueStatusIn, request: Request):
     scope = _scope_from_request(request)
-    if not scope.can_change_issue_status:
+    uid, uname = _recorder_from_request(request)
+    raw = get_issue_raw(issue_id)
+    recorder = bool(raw and (
+        (raw.get("recorded_by_user_id") and uid and int(raw["recorded_by_user_id"]) == int(uid))
+        or (uname and str(raw.get("recorded_by") or "").strip().lower() == uname.strip().lower())
+    ))
+    cancelling = (body.status or "") in ("Cancel", "Cancelled")
+    if not scope.can_change_issue_status and not (cancelling and recorder):
         raise HTTPException(403, "Not permitted to change issue status")
     from ..db.hrm_db import get_issue_employee_id
 
     eid = get_issue_employee_id(issue_id)
     if eid is None:
         raise HTTPException(404, "Issue not found")
-    assert_employee_in_scope(scope, eid)
-    uid, uname = _recorder_from_request(request)
+    if not (cancelling and recorder):
+        assert_employee_in_scope(scope, eid)
     try:
         return update_issue_status(
             issue_id,
@@ -1700,6 +1718,68 @@ def patch_issue_status(issue_id: int, body: IssueStatusIn, request: Request):
         )
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
+
+
+@router.post("/issues/{issue_id}/accept")
+def post_accept_fault(issue_id: int, request: Request, body: IssueResolveIn):
+    scope = _scope_from_request(request)
+    from ..db.hrm_db import get_issue_employee_id
+
+    eid = get_issue_employee_id(issue_id)
+    if eid is None:
+        raise HTTPException(404, "Fault not found")
+    if scope.employee_id and int(scope.employee_id) != int(eid) and not scope.can_change_issue_status:
+        raise HTTPException(403, "Only the concerned employee can accept this fault")
+    uid, uname = _recorder_from_request(request)
+    try:
+        return accept_fault(
+            issue_id, reason=body.resolution or "", user_id=uid, user_name=uname, employee_id=eid
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.post("/issues/{issue_id}/dispute")
+def post_dispute_fault(issue_id: int, request: Request, body: IssueResolveIn):
+    scope = _scope_from_request(request)
+    from ..db.hrm_db import get_issue_employee_id
+
+    eid = get_issue_employee_id(issue_id)
+    if eid is None:
+        raise HTTPException(404, "Fault not found")
+    if scope.employee_id and int(scope.employee_id) != int(eid) and not scope.can_change_issue_status:
+        raise HTTPException(403, "Only the concerned employee can dispute this fault")
+    uid, uname = _recorder_from_request(request)
+    try:
+        return dispute_fault(
+            issue_id, reply=body.resolution or "", user_id=uid, user_name=uname, employee_id=eid
+        )
+    except PermissionError as e:
+        raise HTTPException(403, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.post("/tasks/logs/{log_id}/clarification-reply")
+def post_clarification_reply(log_id: int, request: Request, body: IssueResolveIn):
+    scope = _scope_from_request(request)
+    if not scope.employee_id:
+        raise HTTPException(403, "No employee linked to this login")
+    _, name = _recorder_from_request(request)
+    ok = reply_task_clarification(
+        log_id, body.resolution or "", employee_id=int(scope.employee_id), actor=name
+    )
+    if ok is True:
+        return {"ok": True}
+    if ok == "reason_required":
+        raise HTTPException(400, "Enter your reply")
+    if ok == "forbidden":
+        raise HTTPException(403, "Only the employee can reply")
+    if ok == "not_pending":
+        raise HTTPException(409, "This request is not waiting for a reply")
+    raise HTTPException(404, "Task log not found")
 
 
 @router.patch("/issues/{issue_id}/resolve")
@@ -2117,9 +2197,15 @@ def post_complete_one_time_task(task_id: int, body: OneTimeTaskNotesIn, request:
         body.notes or "",
         break_decision=_clean_break_decision(body.break_decision),
         actor=name,
+        outcome=body.outcome or "Done",
+        blocker_employee_id=body.blocker_employee_id,
     )
     if isinstance(res, dict) and res.get("status") == "break_confirm":
         return _break_confirm_payload(res)
+    if res == "reason_required":
+        raise HTTPException(400, "A reason is required for Missed")
+    if res == "blocker_required":
+        raise HTTPException(400, "Select the employee who is blocking this task, and a reason")
     if res is not True:
         raise HTTPException(400, "Task must be In Progress to mark complete")
     return {"ok": True}
@@ -2153,7 +2239,17 @@ def post_approve_one_time_task(task_id: int, body: OneTimeTaskApprovalIn, reques
     if owner is None:
         raise HTTPException(404, "Task not found")
     _assert_may_review_one_time(scope, task_id, owner)
-    if body.achievement_pct is None or not 0 <= body.achievement_pct <= 100:
+    outcome = ""
+    conn = H._connect()
+    try:
+        got = conn.execute(
+            "SELECT COALESCE(completion_status,'') AS completion_status FROM one_time_tasks WHERE id=?",
+            (int(task_id),),
+        ).fetchone()
+        outcome = str(got["completion_status"] or "") if got else ""
+    finally:
+        conn.close()
+    if outcome != "N/A" and (body.achievement_pct is None or not 0 <= body.achievement_pct <= 100):
         raise HTTPException(400, "Enter achieved % from 0 to 100")
     ok = approve_one_time_task(task_id, body.approved_by or "", body.notes or "", body.achievement_pct)
     if ok == "bad_pct":

@@ -30,7 +30,9 @@ TIMED_TASK_STATUSES = frozenset({"Done", "Partial"})
 PERF_CREDIT_STATUSES = frozenset({"Done", "Partial"})  # Done only if approval satisfied
 
 # HR issue lifecycle (Resolved legacy maps to Resolve)
-ISSUE_STATUSES = frozenset({"Open", "Resolve", "Hold", "Cancel"})
+ISSUE_STATUSES = frozenset({"Open", "Resolve", "Hold", "Cancel", "Pending", "Disputed", "Accepted"})
+# Recorded faults that count on Reports → Faults. Pending / Disputed / Cancel do not.
+FAULT_COUNTED_STATUSES = frozenset({"Open", "Resolve", "Resolved", "Accepted"})
 ISSUE_STATUS_ALIASES = {"Resolved": "Resolve", "Closed": "Resolve", "Cancelled": "Cancel"}
 
 TWICE_A_WEEK = "Twice a Week"
@@ -643,6 +645,7 @@ def init_db():
         "ALTER TABLE task_logs ADD COLUMN achievement_pct INTEGER",
         "ALTER TABLE task_logs ADD COLUMN approval_employee_id INTEGER",
         "ALTER TABLE one_time_tasks ADD COLUMN achievement_pct INTEGER",
+        "ALTER TABLE one_time_tasks ADD COLUMN completion_status TEXT DEFAULT ''",
     ):
         try:
             conn.execute(sql)
@@ -1457,9 +1460,11 @@ def task_log_counts_for_performance(
     Post-cutover: N/A has no impact; Done only after Self/Approved/Auto-Approved.
     """
     st = (status or "").strip()
+    appr_early = (approval_status or "").strip()
     if st == "N/A":
-        if (approval_status or "").strip() in ("Approved", "Auto-Approved"):
-            return "done"
+        # Approved N/A is excluded. Rejected N/A counts as a miss.
+        if appr_early in ("Rejected", "Cancelled"):
+            return "missed"
         return None
     if st in NEUTRAL_TASK_STATUSES:
         return None
@@ -1484,6 +1489,11 @@ def task_log_counts_for_performance(
             return "partial"
         return None
     if st == "Missed":
+        # Waiting on the verifier: not scored yet. Their Achieved % is the score.
+        if linked and appr in ("", "Pending", "Clarification"):
+            return None
+        if appr in ("Approved", "Auto-Approved"):
+            return "rated"
         return "missed"
     if st == "Blocked":
         return "blocked"
@@ -2792,9 +2802,9 @@ def mark_task(
             assigner_id = None
     approver_id = linked_id or assigner_id or (manager_id if manager_id and manager_id != owner_id else None)
 
-    # Done/Partial/N/A go to the accountable person, or the HOD when none is set.
-    # Missed and Blocked are saved directly and do not wait for approval.
-    if status in ("Done", "Partial", "N/A") and approver_id:
+    # Done / Partial / N/A / Missed go to the Linked Person, or Assigned By when blank.
+    # Blocked is recorded directly and opens a linked fault for the blocker.
+    if status in ("Done", "Partial", "N/A", "Missed") and approver_id:
         approval_status = "Pending"
         approved_by = ""
         approved_at = ""
@@ -2824,6 +2834,10 @@ def mark_task(
            FROM task_logs WHERE responsibility_id=? AND log_date=?""",
         (responsibility_id, log_date),
     ).fetchone()
+
+    if status == "Missed" and not (remarks or "").strip() and not allow_override:
+        conn.close()
+        return "reason_required"
 
     if (
         existing
@@ -2984,7 +2998,7 @@ def mark_task(
                     resp["employee_id"],
                     resp["department_id"],
                     task_log_id["id"] if task_log_id else None,
-                    "Open",
+                    "Pending",
                 ),
             )
 
@@ -3057,7 +3071,7 @@ def list_pending_linked_approvals(linked_employee_id: int) -> list[dict]:
         LEFT JOIN employees be ON be.id=r.backup_employee_id
         LEFT JOIN employees le ON le.id=r.linked_to_employee_id
         WHERE tl.approval_status='Pending'
-          AND tl.status IN ('Done','Partial','N/A')
+          AND tl.status IN ('Done','Partial','N/A','Missed')
           AND r.active=1
           AND (
             (r.linked_to_employee_id=? AND r.linked_to_employee_id != tl.employee_id)
@@ -3111,6 +3125,8 @@ def list_linked_approval_bucket(linked_employee_id: int) -> list[dict]:
         """SELECT t.id as task_id, t.title, t.description, t.status, t.due_date,
                   t.employee_id as assignee_employee_id, e.name as assignee_name,
                   t.priority, t.approval_notes as remarks, t.completed_at, t.started_at,
+                  COALESCE(t.completion_status, '') as completion_status,
+                  COALESCE(t.completion_notes, '') as completion_notes,
                   COALESCE(t.active_seconds, 0) as work_seconds
            FROM one_time_tasks t
            JOIN employees e ON e.id=t.employee_id
@@ -4096,6 +4112,30 @@ def rollover_unfinished_nondaily(conn, employee_id: int, as_of: str, due_ctx: "D
             "SELECT id, status FROM task_logs WHERE responsibility_id=? AND log_date=?",
             (int(rd["id"]), last.isoformat()),
         ).fetchone()
+        # A new scheduled day starts a fresh occurrence. The previous one, if still
+        # open, becomes Missed and is not carried again.
+        if responsibility_due_on(rd, day, due_ctx, employee_id=employee_id) and last.isoformat() != day:
+            prev_status = str(log["status"] or "").strip() if log else ""
+            if prev_status not in _ROLL_FINISHED and prev_status not in ("Missed", "Blocked"):
+                note = "Unresolved when the next scheduled day started"
+                if log:
+                    conn.execute(
+                        """UPDATE task_logs
+                           SET status='Missed',
+                               remarks=CASE WHEN TRIM(COALESCE(remarks,''))='' THEN ? ELSE remarks END,
+                               marked_by=CASE WHEN TRIM(COALESCE(marked_by,''))='' THEN 'system' ELSE marked_by END
+                           WHERE id=?""",
+                        (note, int(log["id"])),
+                    )
+                else:
+                    conn.execute(
+                        """INSERT INTO task_logs(
+                            responsibility_id, employee_id, log_date, status, remarks, marked_by, marked_at
+                        ) VALUES(?,?,?,?,?,?,?)""",
+                        (int(rd["id"]), int(employee_id), last.isoformat(), "Missed", note, "system", _now_iso()),
+                    )
+                inserted += 1
+            continue
         if log and str(log["status"] or "").strip() in _ROLL_FINISHED:
             continue
         if conn.execute(
@@ -4166,8 +4206,8 @@ def approve_task_log(
     allow_override: bool = False,
     achievement_pct: int | None = None,
 ) -> str | bool:
-    """Linked-person Approve/Cancel a Done/Partial task. action: Approved | Cancelled."""
-    if action not in ("Approved", "Cancelled"):
+    """Linked-person Approve / Reject / Clarification. action: Approved | Cancelled | Clarification."""
+    if action not in ("Approved", "Cancelled", "Clarification"):
         return "invalid_action"
     # Approve requires Achieved % (N/A may default to 100 below).
     # Reject reason is enforced at the HTTP layer; DB callers may omit notes.
@@ -4206,7 +4246,7 @@ def approve_task_log(
     if linked and linked_employee_id is not None and int(linked) != int(linked_employee_id) and not allow_override:
         conn.close()
         return "forbidden"
-    if (row["status"] or "") not in ("Done", "Partial", "N/A"):
+    if (row["status"] or "") not in ("Done", "Partial", "N/A", "Missed"):
         conn.close()
         return "not_pending"
     appr = (row["approval_status"] if "approval_status" in row.keys() else "") or ""
@@ -4225,18 +4265,38 @@ def approve_task_log(
     # No calendar or 48-hour window closes Approve (or Reject).
 
     new_status = row["status"]
-    if action == "Cancelled":
-        # N/A sent back so the employee can choose another status. Other rejects stay Missed.
+    kept_notes = str(row["remarks"] or "")
+    if action == "Clarification":
+        question = (notes or "").strip()
+        if not question:
+            conn.close()
+            return "reason_required"
+        approval = "Clarification"
+        if question not in kept_notes:
+            kept_notes = (kept_notes + "\n" if kept_notes else "") + f"Clarification: {question}"
+        pct = None
+    elif action == "Cancelled":
+        # N/A stays N/A and counts against performance. Done/Partial become Missed.
+        # Notes already on the row are kept.
         if (row["status"] or "") == "N/A":
-            new_status = "Pending"
             approval = "Rejected"
         else:
             new_status = "Missed"
             approval = "Cancelled"
+        reason = (notes or "").strip()
+        if reason and reason not in kept_notes:
+            kept_notes = (kept_notes + "\n" if kept_notes else "") + f"Rejected: {reason}"
+        pct = None
     else:
         approval = "Approved"
-        if pct is None and (row["status"] or "") == "N/A":
-            pct = 100
+        if (row["status"] or "") == "N/A":
+            pct = None
+        elif pct is None:
+            conn.close()
+            return "pct_required"
+        extra = (notes or "").strip()
+        if extra and extra not in kept_notes:
+            kept_notes = (kept_notes + "\n" if kept_notes else "") + extra
 
     conn.execute(
         """UPDATE task_logs SET status=?, approval_status=?, approved_by=?, approved_at=?, remarks=?,
@@ -4247,7 +4307,7 @@ def approve_task_log(
             approval,
             actor,
             _now_iso(),
-            (notes or row["remarks"] or "") if notes else (row["remarks"] or ""),
+            kept_notes,
             pct,
             task_log_id,
         ),
@@ -4274,10 +4334,31 @@ def approve_task_log(
                WHERE task_log_id=? AND linked_to_employee_id=?""",
             (task_log_id, linked_clear),
         )
+    if action == "Clarification":
+        assignee_id = int(row["employee_id"])
+        title = str(row["title"] if "title" in row.keys() and row["title"] else "Task")
+        question = str(notes or "").strip()
+        conn.execute(
+            """INSERT INTO task_approval_notifications(
+                task_log_id, responsibility_id, linked_to_employee_id, assignee_employee_id,
+                log_date, title, assignee_name, message, is_read, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,0,?)""",
+            (
+                task_log_id,
+                int(row["responsibility_id"]),
+                assignee_id,
+                assignee_id,
+                str(row["log_date"]),
+                title,
+                "",
+                f"Clarification needed on '{title}' ({row['log_date']}): {question}",
+                _now_iso(),
+            ),
+        )
     if action == "Cancelled":
         assignee_id = int(row["employee_id"])
         title = str(row["title"] if "title" in row.keys() and row["title"] else "Task")
-        carry = _carry_forward_rejected(conn, row, actor)
+        carry = None if (row["status"] or "") == "N/A" else _carry_forward_rejected(conn, row, actor)
         reason = str(notes or "").strip()
         msg = (
             f"Your mark on '{title}' ({row['log_date']}) was rejected by {actor or 'linked approver'}. "
@@ -4302,6 +4383,60 @@ def approve_task_log(
                 title,
                 "",
                 msg,
+                _now_iso(),
+            ),
+        )
+    conn.commit()
+    conn.close()
+    return True
+
+
+def reply_task_clarification(task_log_id: int, reply: str, *, employee_id: int, actor: str = "") -> str | bool:
+    """Employee answers a clarification. The same request returns to the verifier."""
+    text = (reply or "").strip()
+    if not text:
+        return "reason_required"
+    conn = _connect()
+    row = conn.execute(
+        """SELECT tl.*, r.linked_to_employee_id, r.assigned_by_employee_id, r.title
+           FROM task_logs tl JOIN responsibilities r ON r.id=tl.responsibility_id
+           WHERE tl.id=?""",
+        (int(task_log_id),),
+    ).fetchone()
+    if not row:
+        conn.close()
+        return False
+    if int(row["employee_id"]) != int(employee_id):
+        conn.close()
+        return "forbidden"
+    if (row["approval_status"] or "") != "Clarification":
+        conn.close()
+        return "not_pending"
+    kept = str(row["remarks"] or "")
+    if text not in kept:
+        kept = (kept + "\n" if kept else "") + f"Reply: {text}"
+    conn.execute(
+        "UPDATE task_logs SET approval_status='Pending', remarks=? WHERE id=?",
+        (kept, int(task_log_id)),
+    )
+    approver = row["approval_employee_id"] if "approval_employee_id" in row.keys() else None
+    if not approver:
+        approver = row["linked_to_employee_id"] or row["assigned_by_employee_id"]
+    if approver:
+        conn.execute(
+            """INSERT INTO task_approval_notifications(
+                task_log_id, responsibility_id, linked_to_employee_id, assignee_employee_id,
+                log_date, title, assignee_name, message, is_read, created_at
+            ) VALUES (?,?,?,?,?,?,?,?,0,?)""",
+            (
+                int(task_log_id),
+                int(row["responsibility_id"]),
+                int(approver),
+                int(row["employee_id"]),
+                str(row["log_date"]),
+                str(row["title"] or ""),
+                actor or "",
+                f"{actor or 'Employee'} replied on '{row['title']}': {text}",
                 _now_iso(),
             ),
         )
@@ -4965,6 +5100,85 @@ def update_issue_status(
     return {"ok": True, "id": issue_id, "status": status}
 
 
+def accept_fault(
+    issue_id: int, *, reason: str = "", user_id: int | None = None, user_name: str = "", employee_id: int | None = None
+) -> dict:
+    """Concerned employee accepts. Reason is optional. Accepted faults count in Reports."""
+    conn = _connect()
+    row = conn.execute("SELECT * FROM issue_logs WHERE id=?", (issue_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise ValueError("Fault not found")
+    old = dict(row)
+    if employee_id and int(old.get("employee_id") or 0) != int(employee_id):
+        conn.close()
+        raise PermissionError("Only the concerned employee can accept this fault")
+    if (old.get("status") or "") not in ("Pending", "Disputed", "Open"):
+        conn.close()
+        raise ValueError("This fault is not waiting for acceptance")
+    note = (reason or "").strip()
+    kept = str(old.get("resolution") or "")
+    if note and note not in kept:
+        kept = (kept + "\n" if kept else "") + f"Accepted: {note}"
+    conn.execute(
+        "UPDATE issue_logs SET status='Accepted', resolution=?, updated_at=? WHERE id=?",
+        (kept, _now(), issue_id),
+    )
+    _append_issue_history(
+        conn, issue_id, action="Fault Accepted", field_name="status",
+        previous_value=old.get("status") or "", new_value="Accepted",
+        user_id=user_id, user_name=user_name,
+    )
+    _notify_issue(
+        conn, issue_id, "accepted",
+        f"{user_name or 'Employee'} accepted fault: {old.get('title') or ''}",
+        recipient_user_id=old.get("recorded_by_user_id"),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": issue_id, "status": "Accepted"}
+
+
+def dispute_fault(
+    issue_id: int, *, reply: str, user_id: int | None = None, user_name: str = "", employee_id: int | None = None
+) -> dict:
+    """Concerned employee disputes. The reply goes back to the person who recorded it."""
+    text = (reply or "").strip()
+    if not text:
+        raise ValueError("A reply is required to dispute a fault")
+    conn = _connect()
+    row = conn.execute("SELECT * FROM issue_logs WHERE id=?", (issue_id,)).fetchone()
+    if not row:
+        conn.close()
+        raise ValueError("Fault not found")
+    old = dict(row)
+    if employee_id and int(old.get("employee_id") or 0) != int(employee_id):
+        conn.close()
+        raise PermissionError("Only the concerned employee can dispute this fault")
+    if (old.get("status") or "") not in ("Pending", "Disputed", "Open"):
+        conn.close()
+        raise ValueError("This fault is not open for a reply")
+    kept = str(old.get("resolution") or "")
+    kept = (kept + "\n" if kept else "") + f"Dispute: {text}"
+    conn.execute(
+        "UPDATE issue_logs SET status='Disputed', resolution=?, updated_at=? WHERE id=?",
+        (kept, _now(), issue_id),
+    )
+    _append_issue_history(
+        conn, issue_id, action="Fault Disputed", field_name="reply",
+        previous_value=old.get("status") or "", new_value=text,
+        user_id=user_id, user_name=user_name,
+    )
+    _notify_issue(
+        conn, issue_id, "disputed",
+        f"{user_name or 'Employee'} disputed '{old.get('title') or ''}': {text}",
+        recipient_user_id=old.get("recorded_by_user_id"),
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True, "id": issue_id, "status": "Disputed"}
+
+
 def update_issue(
     issue_id: int,
     data: dict,
@@ -5455,6 +5669,12 @@ def get_appraisal(employee_id: int, from_date: str = None, to_date: str = None):
             missed += 1
         elif bucket == "blocked":
             blocked += 1
+        elif bucket == "rated":
+            raw = t["achievement_pct"] if "achievement_pct" in t.keys() else None
+            try:
+                credit_done += float(raw) / 100.0 if raw is not None and str(raw) != "" else 0.0
+            except (TypeError, ValueError):
+                pass
     # Also count legacy raw statuses for display (exclude N/A from denominator)
     for t in task_logs:
         st = t["status"]
@@ -5470,6 +5690,33 @@ def get_appraisal(employee_id: int, from_date: str = None, to_date: str = None):
         [_one_time_task_row(r) for r in ot_rows], fd, td, today
     )
     combined_pct = _combined_performance_pct(resp_pct, ot_summary)
+    has_resp = total_counted > 0
+    has_tasks = int(ot_summary.get("total") or 0) > 0
+    if has_resp and has_tasks:
+        resp_w, task_w = 70.0, 30.0
+    elif has_resp:
+        resp_w, task_w = 100.0, 0.0
+    elif has_tasks:
+        resp_w, task_w = 0.0, 100.0
+    else:
+        resp_w, task_w = 0.0, 0.0
+    task_ach = float(ot_summary.get("performance_pct") or 0)
+    resp_contrib = round(resp_w * float(resp_pct) / 100.0, 1)
+    task_contrib = round(task_w * task_ach / 100.0, 1)
+    appraisal_rows = [
+        {
+            "category": "Responsibilities",
+            "appraisal_weightage_pct": resp_w,
+            "achieved_pct": resp_pct,
+            "final_contribution_pct": resp_contrib,
+        },
+        {
+            "category": "Tasks",
+            "appraisal_weightage_pct": task_w,
+            "achieved_pct": task_ach if has_tasks else 0,
+            "final_contribution_pct": task_contrib,
+        },
+    ]
 
     return {
         "employee": emp,
@@ -5492,6 +5739,8 @@ def get_appraisal(employee_id: int, from_date: str = None, to_date: str = None):
         "issues": [dict(i) for i in issues],
         "blockers_caused": [dict(b) for b in blockers_caused],
         "task_logs": [dict(t) for t in task_logs],
+        "appraisal_rows": appraisal_rows,
+        "total_appraisal_pct": round(resp_contrib + task_contrib, 1),
     }
 
 
@@ -5700,9 +5949,11 @@ def get_employee_day_check(employee_id: int, check_date: str | None = None) -> d
         if (item.get("frequency") or "").strip().lower() == "whenever required":
             whenever_required.append(item)
             return
+        if item.get("approval_status") in ("Pending", "Clarification") and status in (
+            "Done", "Partial", "N/A", "Missed",
+        ):
+            submitted_for_approval.append(item)
         if status in ("Done", "Partial"):
-            if item.get("approval_status") == "Pending":
-                submitted_for_approval.append(item)
             worked_on.append(item)
         elif status in ("Leave", "N/A"):
             other.append(item)
@@ -6078,7 +6329,7 @@ def get_performance(department_id=None, from_date=None, to_date=None):
 
     resps = conn.execute(
         f"""
-        SELECT r.id, r.employee_id, r.frequency, e.name as employee_name,
+        SELECT r.id, r.title, r.employee_id, r.frequency, e.name as employee_name,
                d.name as department_name,
                COALESCE(r.kpi_weightage, 0) as kpi_weightage
         FROM responsibilities r
@@ -6114,6 +6365,7 @@ def get_performance(department_id=None, from_date=None, to_date=None):
         SELECT employee_id, COUNT(*) as cnt, severity
         FROM issue_logs
         {issue_cond} AND issue_date BETWEEN ? AND ?
+          AND status IN ('Open','Resolve','Resolved','Accepted')
         GROUP BY employee_id, severity
     """,
         issue_params + [fd, td],
@@ -6180,6 +6432,7 @@ def get_performance(department_id=None, from_date=None, to_date=None):
         ot_by_emp.setdefault(int(task["employee_id"]), []).append(task)
 
     emp_stats: dict = {}
+    lines_by_emp: dict = {}
     for r in resps:
         eid = r["employee_id"]
         if eid not in emp_stats:
@@ -6262,6 +6515,25 @@ def get_performance(department_id=None, from_date=None, to_date=None):
                     emp_stats[target]["blocked_tasks"] += 1
                 else:
                     blocked += 1
+            elif bucket == "rated":
+                factor = credit if credit is not None else 0.0
+                if covered:
+                    emp_stats[target]["done_tasks"] += factor * unit_w
+                else:
+                    done_weight += factor * unit_w
+        denom = max(0, expected - cover_days) * unit_w
+        achieved = round((done_weight / denom) * 100, 1) if denom else 0
+        weight = float(r["kpi_weightage"] or 0) if "kpi_weightage" in r.keys() else 0.0
+        lines_by_emp.setdefault(int(eid), []).append(
+            {
+                "responsibility_id": int(r["id"]),
+                "title": r["title"] if "title" in r.keys() else "",
+                "frequency": r["frequency"],
+                "weightage_pct": weight,
+                "verified_achieved_pct": achieved,
+                "contribution_pct": round(weight * achieved / 100.0, 2),
+            }
+        )
         emp_stats[eid]["total_tasks"] += max(0, expected - cover_days) * unit_w
         emp_stats[eid]["done_tasks"] += done_weight
         emp_stats[eid]["missed_tasks"] += missed
@@ -6308,6 +6580,7 @@ def get_performance(department_id=None, from_date=None, to_date=None):
                 "issues_moderate": issues.get("Moderate", 0),
                 "issues_major": issues.get("Major", 0),
                 "blockers_caused": blocker_map.get(eid, 0),
+                "responsibility_lines": lines_by_emp.get(eid, []),
             }
         )
 
@@ -6352,6 +6625,14 @@ def _task_completed_on_time(task: dict) -> bool:
 
 def _summarize_one_time_tasks(tasks: list, fd: str, td: str, today: str):
     period_tasks = [t for t in tasks if _task_in_appraisal_period(t, fd, td, today)]
+    # Approved N/A is outside the performance calculation.
+    period_tasks = [
+        t for t in period_tasks
+        if not (
+            (t.get("completion_status") or "") == "N/A"
+            and _normalize_one_time_status(t.get("status") or "") == "Approved"
+        )
+    ]
     total = len(period_tasks)
     # Post-cutover: awaiting approval does not inflate performance (counts only after Approved)
     # Pre-cutover tasks (created before cutover) keep partial credit for Done awaiting HOD.
@@ -6880,7 +7161,9 @@ def complete_one_time_task(
     *,
     break_decision: str | None = None,
     actor: str = "",
-) -> bool | dict:
+    outcome: str = "Done",
+    blocker_employee_id: int | None = None,
+) -> bool | dict | str:
     """Mark Done. Returns {"status": "break_confirm", ...} when slots overlap a break and
     no break_decision ('count' | 'deduct') was supplied."""
     conn = _connect()
@@ -6892,6 +7175,15 @@ def complete_one_time_task(
         conn.close()
         return False
     row = dict(row)
+    outcome = (outcome or "Done").strip()
+    if outcome not in ("Done", "Partial", "N/A", "Missed", "Blocked"):
+        outcome = "Done"
+    if outcome == "Missed" and not (completion_notes or "").strip():
+        conn.close()
+        return "reason_required"
+    if outcome == "Blocked" and not blocker_employee_id:
+        conn.close()
+        return "blocker_required"
     now = _now_iso()
     if break_decision not in ("count", "deduct"):
         breaks = entity_break_overlaps(conn, SLOT_ONE_TIME, task_id, now=now)
@@ -6909,14 +7201,37 @@ def complete_one_time_task(
     mins = active // 60
     if mins <= 0 and row.get("started_at"):
         mins = _duration_minutes(str(row["started_at"]), now)
+    saved_status = "Blocked" if outcome == "Blocked" else "Done"
     conn.execute(
         """UPDATE one_time_tasks
-           SET status='Done', completed_at=?, duration_minutes=?, active_seconds=?,
+           SET status=?, completed_at=?, duration_minutes=?, active_seconds=?,
                paused_at='', session_started_at='', auto_paused=0,
-               completion_notes=?, updated_at=?
+               completion_notes=?, completion_status=?, updated_at=?
            WHERE id=?""",
-        (now, mins, active, completion_notes or "", now, task_id),
+        (saved_status, now, mins, active, completion_notes or "", outcome, now, task_id),
     )
+    if outcome == "Blocked" and blocker_employee_id:
+        blocker = conn.execute(
+            "SELECT department_id FROM employees WHERE id=?", (int(blocker_employee_id),)
+        ).fetchone()
+        conn.execute(
+            """INSERT INTO issue_logs(
+                employee_id, department_id, issue_date, issue_type, severity,
+                title, description, recorded_by, caused_by_employee_id, status)
+               VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (
+                int(blocker_employee_id),
+                blocker["department_id"] if blocker else None,
+                now[:10],
+                "Dependency Missed",
+                "Moderate",
+                f"Blocked task — {row.get('title') or 'Task'}",
+                completion_notes or "",
+                actor or "",
+                row.get("employee_id"),
+                "Pending",
+            ),
+        )
     _close_open_slots(conn, SLOT_ONE_TIME, task_id, now, reason="end")
     if break_decision in ("count", "deduct"):
         _apply_break_decision(conn, SLOT_ONE_TIME, task_id, break_decision, actor=actor)

@@ -324,7 +324,7 @@ def test_row4_weekly_reject_missed_and_reassigned_next_day(env):
 
     clock.t = f"{WED} 12:00:00"
     assert hrm_db.mark_task(rid, WED, "Done", "Worker A", allow_override=True) is True
-    assert hrm_db.approve_task_log(_log_id(a, rid, WED), actor="Hod H", linked_employee_id=h, action="Approved") is True
+    assert hrm_db.approve_task_log(_log_id(a, rid, WED), actor="Hod H", linked_employee_id=h, action="Approved", achievement_pct=100) is True
     assert _check_item(a, rid, THU) is None
     assert _check_item(a, rid, WED)["pending_since"] == MON
 
@@ -586,7 +586,8 @@ def test_done_needs_working_time_and_na_goes_for_approval(env):
     conn = hrm_db._connect()
     again = conn.execute("SELECT status, approval_status FROM task_logs WHERE id=?", (log["id"],)).fetchone()
     conn.close()
-    assert again["status"] == "Pending" and again["approval_status"] == "Rejected"
+    # Rejected N/A stays N/A and counts against performance. It is not cleared back to Pending.
+    assert again["status"] == "N/A" and again["approval_status"] == "Rejected"
 
 
 def test_row9_approved_percent_is_the_responsibility_score(env):

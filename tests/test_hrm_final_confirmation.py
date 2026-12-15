@@ -113,7 +113,7 @@ def test_linked_to_pending_until_approved(hrm):
     items = snap["worked_on"] + snap["not_worked"] + snap["other"] + snap["whenever_required"]
     item = next(i for i in items if i["responsibility_id"] == rid)
     assert item["approval_status"] == "Pending"
-    assert approve_task_log(item["task_log_id"], actor="Linked B", linked_employee_id=b) is True
+    assert approve_task_log(item["task_log_id"], actor="Linked B", linked_employee_id=b, achievement_pct=100) is True
     assert (
         task_log_counts_for_performance(
             "Done", approval_status="Approved", log_date=day, linked_to_employee_id=b

@@ -193,7 +193,7 @@ def test_assignee_cannot_approve_own(hrm, monkeypatch):
                 log_id = item.get("task_log_id")
     assert log_id
     assert approve_task_log(log_id, linked_employee_id=a, action="Approved") == "self_forbidden"
-    assert approve_task_log(log_id, linked_employee_id=boss, action="Approved") is True
+    assert approve_task_log(log_id, linked_employee_id=boss, action="Approved", achievement_pct=100) is True
 
 
 def test_timer_status_paused():
@@ -333,6 +333,6 @@ def test_linked_to_gets_pending_approval_notification(hrm, monkeypatch):
     notes = hrm_db.list_approval_notifications(boss, unread_only=True)
     assert any(n.get("responsibility_id") == rid for n in notes)
     log_id = pending[0]["task_log_id"]
-    assert approve_task_log(log_id, linked_employee_id=boss, action="Approved") is True
+    assert approve_task_log(log_id, linked_employee_id=boss, action="Approved", achievement_pct=100) is True
     assert hrm_db.list_pending_linked_approvals(boss) == []
     assert hrm_db.list_approval_notifications(boss, unread_only=True) == []
