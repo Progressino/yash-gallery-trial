@@ -2010,6 +2010,28 @@ def list_employees(department_id=None, status="Active", employee_id: int | None 
     return [dict(r) for r in rows]
 
 
+def _ensure_attendance_code_column(conn) -> None:
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(employees)").fetchall()}
+    if "biometric_code" not in cols:
+        conn.execute("ALTER TABLE employees ADD COLUMN biometric_code TEXT DEFAULT ''")
+
+
+def _assert_attendance_code_free(conn, code: str, *, exclude_id: int | None = None) -> None:
+    """One attendance code per active employee. Blank is always allowed."""
+    text = str(code or "").strip()
+    if not text:
+        return
+    row = conn.execute(
+        """SELECT id, name FROM employees
+           WHERE status='Active' AND LOWER(TRIM(COALESCE(biometric_code,'')))=LOWER(TRIM(?))
+             AND id!=?
+           LIMIT 1""",
+        (text, int(exclude_id or 0)),
+    ).fetchone()
+    if row:
+        raise ValueError(f"Attendance code {text} is already used by {row['name']}")
+
+
 def create_employee(data: dict):
     conn = _connect()
     name = (data.get("name") or "").strip()
@@ -2046,6 +2068,16 @@ def create_employee(data: dict):
             data.get("reports_to_employee_id"),
         ),
     )
+    eid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+    bio = str(data.get("biometric_code") or "").strip()
+    if bio:
+        _ensure_attendance_code_column(conn)
+        try:
+            _assert_attendance_code_free(conn, bio, exclude_id=eid)
+        except ValueError:
+            conn.close()
+            raise
+        conn.execute("UPDATE employees SET biometric_code=? WHERE id=?", (bio, eid))
     conn.commit()
     conn.close()
     return code
@@ -2063,7 +2095,10 @@ def update_employee(eid: int, data: dict):
         "status",
         "emp_code",
         "reports_to_employee_id",
+        "biometric_code",
     ]
+    if "biometric_code" in data:
+        _ensure_attendance_code_column(conn)
     payload = {k: data[k] for k in data if k in allowed}
     if "name" in payload and payload["name"]:
         dup = conn.execute(
@@ -2086,6 +2121,13 @@ def update_employee(eid: int, data: dict):
             conn.close()
             raise ValueError(f"Employee ID already exists: {code}")
         payload["emp_code"] = code
+    if "biometric_code" in payload:
+        payload["biometric_code"] = str(payload["biometric_code"] or "").strip()
+        try:
+            _assert_attendance_code_free(conn, payload["biometric_code"], exclude_id=eid)
+        except ValueError:
+            conn.close()
+            raise
     sets = ", ".join(f"{k}=?" for k in payload)
     vals = list(payload.values()) + [eid]
     if sets:

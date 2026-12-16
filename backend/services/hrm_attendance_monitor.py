@@ -6,6 +6,7 @@ or emp_code). Until punches are synced, Attendance is never forced to Absent.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from ..db import hrm_db as H
@@ -74,6 +75,152 @@ def _sync_state(conn) -> dict:
     ensure_attendance_tables(conn)
     row = conn.execute("SELECT * FROM hrm_biometric_sync_state WHERE id=1").fetchone()
     return dict(row) if row else {"last_sync_at": "", "last_error": "", "last_ok_at": "", "note": ""}
+
+
+def _in_out_times(punches: list[dict]) -> tuple[str, str, bool]:
+    """First IN, last OUT, and whether the person is currently punched in."""
+    if not punches:
+        return "", "", False
+    ins = [p for p in punches if str(p.get("punch_type") or "").lower() in ("in", "i")]
+    outs = [p for p in punches if str(p.get("punch_type") or "").lower() in ("out", "o")]
+    if ins or outs:
+        bio_in = str(ins[0]["punch_at"]) if ins else ""
+        bio_out = str(outs[-1]["punch_at"]) if outs else ""
+    else:
+        bio_in = str(punches[0]["punch_at"])
+        bio_out = str(punches[-1]["punch_at"]) if len(punches) > 1 else ""
+    if bio_out and bio_out == bio_in:
+        bio_out = ""
+    last_type = str(punches[-1].get("punch_type") or "").lower()
+    if last_type in ("in", "i"):
+        open_punch = True
+    elif last_type in ("out", "o"):
+        open_punch = False
+    else:
+        open_punch = len(punches) % 2 == 1
+    return bio_in, bio_out, open_punch
+
+
+def _today_payload(emp, day: str, punches: list[dict]) -> dict:
+    bio_in, bio_out, open_punch = _in_out_times(punches)
+    return {
+        "employee_id": int(emp["id"]),
+        "employee_name": emp["name"] if "name" in emp.keys() else "",
+        "emp_code": emp["emp_code"],
+        "attendance_code": emp["biometric_code"] or "",
+        "work_date": day,
+        "punch_in": bio_in,
+        "punch_out": bio_out,
+        "open": open_punch,
+        "can_punch_in": not open_punch,
+        "can_punch_out": open_punch,
+        "punches": punches,
+    }
+
+
+def attendance_today(employee_id: int, *, work_date: str = "") -> dict | None:
+    day = (work_date or H.today_ist().isoformat())[:10]
+    conn = H._connect()
+    try:
+        ensure_attendance_tables(conn)
+        emp = conn.execute(
+            "SELECT id, name, emp_code, COALESCE(biometric_code,'') AS biometric_code FROM employees WHERE id=? AND status='Active'",
+            (int(employee_id),),
+        ).fetchone()
+        if not emp:
+            return None
+        punches = _punches_for_day(conn, int(employee_id), day)
+        return _today_payload(emp, day, punches)
+    finally:
+        conn.close()
+
+
+def record_hrm_punch(
+    employee_id: int,
+    *,
+    punch_type: str,
+    punch_at: str = "",
+    actor: str = "",
+    source: str = "hrm",
+) -> dict | str:
+    """Record one IN or OUT inside HRM. A supplied time is a correction and skips the in/out sequence check."""
+    kind = str(punch_type or "").strip().lower()
+    if kind not in ("in", "out"):
+        return "bad_type"
+    supplied = bool(str(punch_at or "").strip())
+    when = H._parse_clock(punch_at) if supplied else H._now_iso()
+    if not when:
+        return "bad_time"
+    day = when[:10]
+    conn = H._connect()
+    try:
+        ensure_attendance_tables(conn)
+        emp = conn.execute(
+            """SELECT id, name, emp_code, COALESCE(biometric_code,'') AS biometric_code
+               FROM employees WHERE id=? AND status='Active'""",
+            (int(employee_id),),
+        ).fetchone()
+        if not emp:
+            return "not_found"
+        code = str(emp["biometric_code"] or "").strip() or str(emp["emp_code"] or "")
+        if not supplied:
+            punches = _punches_for_day(conn, int(employee_id), day)
+            _, _, open_punch = _in_out_times(punches)
+            if kind == "in" and open_punch:
+                return "already_in"
+            if kind == "out" and not open_punch:
+                return "not_in"
+
+        existing = conn.execute(
+            "SELECT id, punch_type FROM hrm_biometric_punches WHERE employee_id=? AND punch_at=? LIMIT 1",
+            (int(employee_id), when),
+        ).fetchone()
+        if existing and str(existing["punch_type"] or "").lower() == kind:
+            punches = _punches_for_day(conn, int(employee_id), day)
+            return {
+                "ok": True,
+                "duplicate": True,
+                "punch_at": when,
+                "punch_type": existing["punch_type"],
+                "today": _today_payload(emp, day, punches),
+            }
+        if existing:
+            base = datetime.strptime(when, "%Y-%m-%d %H:%M:%S")
+            for step in range(1, 6):
+                candidate = (base + timedelta(seconds=step)).strftime("%Y-%m-%d %H:%M:%S")
+                taken = conn.execute(
+                    "SELECT id FROM hrm_biometric_punches WHERE employee_id=? AND punch_at=? LIMIT 1",
+                    (int(employee_id), candidate),
+                ).fetchone()
+                if not taken:
+                    when = candidate
+                    day = when[:10]
+                    break
+
+        conn.execute(
+            """INSERT INTO hrm_biometric_punches(
+                employee_id, biometric_code, punch_at, punch_type, source)
+               VALUES (?,?,?,?,?)""",
+            (int(employee_id), code, when, kind, source or "hrm"),
+        )
+        stamp = H._now_iso()
+        conn.execute(
+            """UPDATE hrm_biometric_sync_state
+               SET last_sync_at=?, last_ok_at=?, last_error='', note=?
+               WHERE id=1""",
+            (stamp, stamp, f"{kind.upper()} {when} for {code} by {actor or 'system'}"),
+        )
+        conn.commit()
+        punches = _punches_for_day(conn, int(employee_id), day)
+        return {
+            "ok": True,
+            "duplicate": False,
+            "punch_at": when,
+            "punch_type": kind,
+            "today": _today_payload(emp, day, punches),
+        }
+    finally:
+        conn.close()
 
 
 def _punches_for_day(conn, employee_id: int, day: str) -> list[dict]:
@@ -230,17 +377,19 @@ def attendance_monitor_dashboard(
                 current = _work_title(conn, str(first_slot["entity_type"]), int(first_slot["entity_id"]))
                 current_state = "Paused"
 
-            bio_in = punches[0]["punch_at"] if punches else ""
-            bio_out = punches[-1]["punch_at"] if len(punches) > 1 else (punches[0]["punch_at"] if punches else "")
+            bio_in, bio_out, open_punch = _in_out_times(punches)
 
             row = {
                 "employee_id": eid,
                 "employee_name": e.get("name"),
+                "emp_code": e.get("emp_code") or "",
+                "attendance_code": e.get("biometric_code") or "",
                 "department_id": e.get("department_id"),
                 "department_name": e.get("department_name") or "",
                 "attendance_status": att,
+                "attendance_open": open_punch,
                 "biometric_in": bio_in,
-                "biometric_out": bio_out if bio_out != bio_in else "",
+                "biometric_out": bio_out,
                 "hrm_started": hrm_yes,
                 "hrm_start_at": o_start,
                 "work_started": work_yes,
@@ -352,10 +501,11 @@ def import_biometric_punches(rows: list[dict], *, source: str = "import", actor:
         ensure_attendance_tables(conn)
         inserted = 0
         mapped = 0
+        skipped = 0
         for r in rows:
             code = str(r.get("biometric_code") or r.get("emp_code") or "").strip()
             eid = r.get("employee_id")
-            punch_at = str(r.get("punch_at") or "").strip()
+            punch_at = H._parse_clock(str(r.get("punch_at") or "")) or str(r.get("punch_at") or "").strip()
             if not punch_at:
                 continue
             if not eid and code:
@@ -370,6 +520,20 @@ def import_biometric_punches(rows: list[dict], *, source: str = "import", actor:
                 if er:
                     eid = int(er["id"])
                     mapped += 1
+            duplicate = None
+            if eid:
+                duplicate = conn.execute(
+                    "SELECT id FROM hrm_biometric_punches WHERE employee_id=? AND punch_at=? LIMIT 1",
+                    (int(eid), punch_at),
+                ).fetchone()
+            if not duplicate and code:
+                duplicate = conn.execute(
+                    "SELECT id FROM hrm_biometric_punches WHERE biometric_code=? AND punch_at=? LIMIT 1",
+                    (code, punch_at),
+                ).fetchone()
+            if duplicate:
+                skipped += 1
+                continue
             conn.execute(
                 """INSERT INTO hrm_biometric_punches(
                     employee_id, biometric_code, punch_at, punch_type, source)
@@ -388,10 +552,10 @@ def import_biometric_punches(rows: list[dict], *, source: str = "import", actor:
             """UPDATE hrm_biometric_sync_state
                SET last_sync_at=?, last_ok_at=?, last_error='', note=?
                WHERE id=1""",
-            (stamp, stamp, f"Imported {inserted} punches by {actor or 'system'}"),
+            (stamp, stamp, f"Imported {inserted} punches ({skipped} already saved) by {actor or 'system'}"),
         )
         conn.commit()
-        return {"ok": True, "inserted": inserted, "mapped_employees": mapped}
+        return {"ok": True, "inserted": inserted, "skipped": skipped, "mapped_employees": mapped}
     except Exception as e:
         _log.exception("biometric import failed")
         try:

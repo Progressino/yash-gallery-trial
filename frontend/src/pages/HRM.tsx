@@ -15,6 +15,7 @@ import {
   EMPTY_ASSIGN_EXTRA, WorkTrackerTab, assignExtraPayload, type AssignExtra, type AssignView,
 } from './hrmAssignments'
 import { AttendanceMonitorReport } from './hrmAttendanceMonitor'
+import { MyAttendancePunch } from './hrmAttendancePunch'
 
 type Tab = 'dashboard' | 'check' | 'approvals' | 'tracker' | 'employees' | 'responsibilities' | 'tasks' | 'hod' | 'issues' | 'appraisal' | 'performance' | 'reports' | 'hierarchy'
 
@@ -264,7 +265,7 @@ export default function HRM() {
   const [blockedForm, setBlockedForm] = useState({ blocker_employee_id: '' as any, blocker_reason: '', marked_by: '' })
 
   const [deptForm, setDeptForm] = useState({ name: '', description: '', hod_name: '' })
-  const [empForm, setEmpForm] = useState({ name: '', emp_code: '', department_id: '' as any, designation: '', phone: '', email: '', join_date: '', reports_to_employee_id: '' as any })
+  const [empForm, setEmpForm] = useState({ name: '', emp_code: '', biometric_code: '', department_id: '' as any, designation: '', phone: '', email: '', join_date: '', reports_to_employee_id: '' as any })
   const [respForm, setRespForm] = useState({
     employee_id: '' as any, title: '', description: '', frequency: 'Daily', category: 'General',
     added_by: '', assigned_by_employee_id: '' as any, priority: 'Medium', mandatory: false, schedule_weekday: '', schedule_month_day: 0,
@@ -563,7 +564,7 @@ export default function HRM() {
       qc.invalidateQueries({ queryKey: ['hrm-emps'] })
       qc.invalidateQueries({ queryKey: ['hrm-all-emps'] })
       setShowEmpForm(false)
-      setEmpForm({ name: '', emp_code: '', department_id: '', designation: '', phone: '', email: '', join_date: '', reports_to_employee_id: '' as any })
+      setEmpForm({ name: '', emp_code: '', biometric_code: '', department_id: '', designation: '', phone: '', email: '', join_date: '', reports_to_employee_id: '' as any })
       setEmpNameSuggest([])
     },
     onError: (err: any) => alert(err?.response?.data?.detail || 'Could not save employee'),
@@ -1561,6 +1562,8 @@ export default function HRM() {
         ))}
       </div>
 
+      {!!scope?.employee_id && <MyAttendancePunch />}
+
       {/* ── DASHBOARD ── */}
       {tab === 'dashboard' && (
         <div className="space-y-4">
@@ -2378,6 +2381,8 @@ export default function HRM() {
                 </div>
                 <div><label className="text-xs text-gray-500">Employee ID</label>
                   <input value={empForm.emp_code} onChange={e => setEmpForm(f => ({ ...f, emp_code: e.target.value }))} placeholder="Auto if blank" className="w-full border rounded px-2 py-1.5 text-sm mt-1" /></div>
+                <div><label className="text-xs text-gray-500">Attendance code</label>
+                  <input value={empForm.biometric_code} onChange={e => setEmpForm(f => ({ ...f, biometric_code: e.target.value }))} placeholder="Old machine number" className="w-full border rounded px-2 py-1.5 text-sm mt-1" /></div>
                 <div><label className="text-xs text-gray-500">Department</label>
                   <select value={empForm.department_id} onChange={e => setEmpForm(f => ({ ...f, department_id: e.target.value }))} className="w-full border rounded px-2 py-1.5 text-sm mt-1">
                     <option value="">Select</option>
@@ -2394,6 +2399,7 @@ export default function HRM() {
                   onClick={() => createEmpMut.mutate({
                     name: empForm.name.trim(),
                     emp_code: empForm.emp_code.trim() || undefined,
+                    biometric_code: empForm.biometric_code.trim() || undefined,
                     department_id: empForm.department_id ? +empForm.department_id : null,
                     designation: empForm.designation || '',
                     phone: empForm.phone || '',
@@ -2422,6 +2428,7 @@ export default function HRM() {
                       <td colSpan={8} className="px-4 py-3">
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
                           <input value={editEmp.emp_code || ''} onChange={ev => setEditEmp((x: any) => ({ ...x, emp_code: ev.target.value }))} className="border rounded px-2 py-1 text-sm font-mono" placeholder="Emp ID" />
+                          <input value={editEmp.biometric_code || ''} onChange={ev => setEditEmp((x: any) => ({ ...x, biometric_code: ev.target.value }))} className="border rounded px-2 py-1 text-sm font-mono" placeholder="Attendance code" />
                           <input value={editEmp.name} onChange={ev => setEditEmp((x: any) => ({ ...x, name: ev.target.value }))} className="border rounded px-2 py-1 text-sm" placeholder="Name" />
                           <select value={editEmp.department_id || ''} onChange={ev => setEditEmp((x: any) => ({ ...x, department_id: +ev.target.value }))} className="border rounded px-2 py-1 text-sm">
                             <option value="">Dept</option>
@@ -2430,14 +2437,14 @@ export default function HRM() {
                           <input value={editEmp.designation} onChange={ev => setEditEmp((x: any) => ({ ...x, designation: ev.target.value }))} className="border rounded px-2 py-1 text-sm" placeholder="Designation" />
                           <input value={editEmp.email || ''} onChange={ev => setEditEmp((x: any) => ({ ...x, email: ev.target.value }))} className="border rounded px-2 py-1 text-sm" placeholder="Email" />
                           <div className="flex gap-1 col-span-2">
-                            <button onClick={() => updateEmpMut.mutate({ id: e.id, data: { name: editEmp.name, emp_code: editEmp.emp_code, department_id: editEmp.department_id, designation: editEmp.designation, email: editEmp.email } })} className="px-2 py-1 bg-green-600 text-white rounded text-xs">Save</button>
+                            <button onClick={() => updateEmpMut.mutate({ id: e.id, data: { name: editEmp.name, emp_code: editEmp.emp_code, biometric_code: editEmp.biometric_code || '', department_id: editEmp.department_id, designation: editEmp.designation, email: editEmp.email } })} className="px-2 py-1 bg-green-600 text-white rounded text-xs">Save</button>
                             <button onClick={() => setEditEmp(null)} className="px-2 py-1 border rounded text-xs">Cancel</button>
                           </div>
                         </div>
                       </td>
                     ) : (
                       <>
-                        <td className="px-4 py-2 font-mono text-xs text-[#002B5B]">{e.emp_code}</td>
+                        <td className="px-4 py-2 font-mono text-xs text-[#002B5B]">{e.emp_code}{e.biometric_code ? <div className="text-[10px] text-gray-400">Att {e.biometric_code}</div> : null}</td>
                         <td className="px-4 py-2 font-semibold">{e.name}</td>
                         <td className="px-4 py-2 text-gray-500">{e.department_name || '—'}</td>
                         <td className="px-4 py-2 text-gray-500">{e.designation || '—'}</td>
@@ -2446,7 +2453,7 @@ export default function HRM() {
                         <td className="px-4 py-2"><span className={`text-xs px-2 py-0.5 rounded-full ${e.status === 'Active' ? 'bg-green-100 text-green-700' : 'bg-gray-100'}`}>{e.status}</span></td>
                         <td className="px-4 py-2">
                           <div className="flex gap-2">
-                            <button onClick={() => setEditEmp({ id: e.id, emp_code: e.emp_code, name: e.name, department_id: e.department_id, designation: e.designation || '', email: e.email || '' })} className="text-xs text-blue-600">✏️</button>
+                            <button onClick={() => setEditEmp({ id: e.id, emp_code: e.emp_code, biometric_code: e.biometric_code || '', name: e.name, department_id: e.department_id, designation: e.designation || '', email: e.email || '' })} className="text-xs text-blue-600">✏️</button>
                             {canViewEmployeeList && (
                               <button onClick={() => { if (window.confirm(`Delete employee ${e.name} (${e.emp_code})?`)) deleteEmpMut.mutate(e.id) }} className="text-xs text-red-600">🗑️</button>
                             )}

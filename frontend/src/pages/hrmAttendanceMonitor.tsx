@@ -6,8 +6,11 @@ import { todayIst } from './hrmConstants'
 type MonitorRow = {
   employee_id: number
   employee_name: string
+  emp_code?: string
+  attendance_code?: string
   department_name: string
   attendance_status: string
+  attendance_open?: boolean
   biometric_in: string
   biometric_out: string
   hrm_started: boolean
@@ -67,6 +70,16 @@ export function AttendanceMonitorReport({
     staleTime: 20_000,
   })
 
+  const punchMut = useMutation({
+    mutationFn: (body: { employee_id: number; punch_type: 'in' | 'out' }) =>
+      api.post('/hrm/attendance/punch', body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['hrm-att-monitor'] })
+      qc.invalidateQueries({ queryKey: ['hrm-my-attendance'] })
+    },
+    onError: (e: any) => alert(e?.response?.data?.detail || 'Could not record attendance'),
+  })
+
   const remindMut = useMutation({
     mutationFn: (body: { employee_id: number; kind: string }) =>
       api.post('/hrm/reports/attendance-monitor/remind', { ...body, work_date: day }),
@@ -103,8 +116,8 @@ export function AttendanceMonitorReport({
       <div>
         <h3 className="font-semibold text-gray-800">Attendance & Work Monitor</h3>
         <p className="text-xs text-gray-500">
-          Biometric attendance, HRM Office Start and Work Start on one screen. Default date is today.
-          Without biometric sync, employees are shown as <b>Not synced</b> (never forced Absent).
+          Punch In and Punch Out are recorded here. In and Out, Office Start and Work Start are on one screen.
+          Until the first punch of the day is saved, people stay <b>Not synced</b> (never forced Absent).
         </p>
         <p className="text-[11px] text-gray-400 mt-1">
           Sync: {sync.last_ok_at || sync.last_sync_at || '—'}
@@ -178,7 +191,7 @@ export function AttendanceMonitorReport({
           <table className="w-full text-sm min-w-[1200px]">
             <thead>
               <tr className="text-[10px] uppercase text-gray-500 bg-gray-50">
-                {['Employee', 'Department', 'Attendance', 'Bio In', 'Bio Out', 'HRM Started', 'Work Started', 'Current Work', 'Actual Working', 'Action'].map(h => (
+                {['Employee', 'Department', 'Attendance', 'In', 'Out', 'HRM Started', 'Work Started', 'Current Work', 'Actual Working', 'Action'].map(h => (
                   <th key={h} className="text-left px-3 py-2 sticky top-0 z-10 bg-gray-50">{h}</th>
                 ))}
               </tr>
@@ -191,6 +204,9 @@ export function AttendanceMonitorReport({
                       onClick={() => onOpenDwr(r.employee_id, day)}>
                       {r.employee_name}
                     </button>
+                    {(r.attendance_code || r.emp_code) && (
+                      <div className="text-[10px] text-gray-400 font-mono">{r.attendance_code || r.emp_code}</div>
+                    )}
                   </td>
                   <td className="px-3 py-2 text-xs text-gray-600">{r.department_name || '—'}</td>
                   <td className="px-3 py-2 text-xs">{r.attendance_status}</td>
@@ -205,6 +221,20 @@ export function AttendanceMonitorReport({
                   </td>
                   <td className="px-3 py-2 text-xs tabular-nums">{r.working_label}</td>
                   <td className="px-3 py-2 text-xs space-y-1">
+                    {day === todayIst() && !r.attendance_open && r.attendance_status !== 'Leave' && r.attendance_status !== 'Holiday' && r.attendance_status !== 'Weekly Off' && (
+                      <button type="button" disabled={punchMut.isPending}
+                        className="block px-2 py-1 rounded bg-green-700 text-white"
+                        onClick={() => punchMut.mutate({ employee_id: r.employee_id, punch_type: 'in' })}>
+                        Punch In
+                      </button>
+                    )}
+                    {day === todayIst() && r.attendance_open && (
+                      <button type="button" disabled={punchMut.isPending}
+                        className="block px-2 py-1 rounded bg-[#002B5B] text-white"
+                        onClick={() => punchMut.mutate({ employee_id: r.employee_id, punch_type: 'out' })}>
+                        Punch Out
+                      </button>
+                    )}
                     {r.can_remind_hrm && (
                       <button type="button" disabled={remindMut.isPending}
                         className="block px-2 py-1 rounded bg-amber-600 text-white"

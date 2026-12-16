@@ -247,6 +247,7 @@ class EmployeeIn(BaseModel):
     email: Optional[str] = ""
     join_date: Optional[str] = ""
     emp_code: Optional[str] = ""
+    biometric_code: Optional[str] = ""
     reports_to_employee_id: Optional[int] = None
 
     @field_validator("department_id", "reports_to_employee_id", mode="before")
@@ -264,6 +265,7 @@ class EmployeeUpdate(BaseModel):
     join_date: Optional[str] = None
     status: Optional[str] = None
     emp_code: Optional[str] = None
+    biometric_code: Optional[str] = None
     reports_to_employee_id: Optional[int] = None
 
     @field_validator("department_id", "reports_to_employee_id", mode="before")
@@ -2766,6 +2768,63 @@ def post_attendance_reminder(request: Request, body: dict):
     if res == "not_found":
         raise HTTPException(404, "Employee not found")
     return res
+
+
+class AttendancePunchIn(BaseModel):
+    employee_id: Optional[int] = None
+    punch_type: str
+    punch_at: Optional[str] = ""
+
+    @field_validator("employee_id", mode="before")
+    @classmethod
+    def _optional_emp(cls, v: Any) -> Any:
+        return _empty_str_to_none(v)
+
+
+@router.get("/attendance/me")
+def get_my_attendance(request: Request):
+    scope = _scope_from_request(request)
+    if not scope.employee_id:
+        raise HTTPException(400, "Your login is not linked to an employee")
+    from ..services.hrm_attendance_monitor import attendance_today
+    state = attendance_today(int(scope.employee_id))
+    if not state:
+        raise HTTPException(404, "Employee not found")
+    return state
+
+
+@router.post("/attendance/punch")
+def post_attendance_punch(request: Request, body: AttendancePunchIn):
+    """Punch In or Punch Out. Employees punch themselves. Sir, HR and HOD can punch someone in their scope."""
+    scope = _scope_from_request(request)
+    target = body.employee_id or scope.employee_id
+    if not target:
+        raise HTTPException(400, "Choose an employee to punch")
+    is_self = scope.employee_id is not None and int(target) == int(scope.employee_id)
+    if not is_self:
+        if not (scope.can_manage_org or scope.can_edit_assignments):
+            raise HTTPException(403, "You can only punch your own attendance")
+        assert_employee_in_scope(scope, int(target))
+    from ..services.hrm_attendance_monitor import record_hrm_punch
+    _, name = _recorder_from_request(request)
+    result = record_hrm_punch(
+        int(target),
+        punch_type=body.punch_type,
+        punch_at="" if is_self else str(body.punch_at or ""),
+        actor=name,
+        source="hrm",
+    )
+    if result == "bad_type":
+        raise HTTPException(400, "punch_type must be in or out")
+    if result == "bad_time":
+        raise HTTPException(400, "Punch time is not a valid date and time")
+    if result == "not_found":
+        raise HTTPException(404, "Employee not found")
+    if result == "already_in":
+        raise HTTPException(400, "Already punched in. Punch out first.")
+    if result == "not_in":
+        raise HTTPException(400, "Punch in before punching out.")
+    return result
 
 
 @router.post("/reports/attendance-monitor/import-punches")
