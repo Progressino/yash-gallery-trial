@@ -44,6 +44,7 @@ from .routers.grey import router as grey_router
 from .routers.fabric_warehouse import router as fabric_warehouse_router
 from .routers.stitching import router as stitching_router
 from .routers.hrm import router as hrm_router
+from .routers.iclock import router as iclock_router
 from .routers.erp_admin import router as erp_admin_router
 from .routers.marketplace_connect import router as marketplace_router
 from .routers.myntra_partner import router as myntra_partner_router
@@ -3588,7 +3589,7 @@ def _session_po_status_or_result_poll(path: str, method: str) -> bool:
 
 def _session_uses_stitching_db_only(path: str) -> bool:
     """SQLite-only modules — do not block on forecast session blobs."""
-    if path.startswith("/api/stitching/") or path.startswith("/api/hrm/"):
+    if path.startswith("/api/stitching/") or path.startswith("/api/hrm/") or path.startswith("/iclock"):
         return True
     return path.startswith(
         (
@@ -3882,6 +3883,7 @@ app.include_router(grey_router,        prefix="/api/grey",       tags=["grey"])
 app.include_router(fabric_warehouse_router, prefix="/api/fabric-warehouse", tags=["fabric-warehouse"])
 app.include_router(stitching_router,   prefix="/api/stitching",  tags=["stitching"])
 app.include_router(hrm_router,         prefix="/api/hrm",        tags=["hrm"])
+app.include_router(iclock_router,      prefix="/iclock",         tags=["fingerprint"])
 app.include_router(erp_admin_router,   prefix="/api/erp-admin",  tags=["erp-admin"])
 app.include_router(admin_performance_router, prefix="/api/admin", tags=["admin-performance"])
 app.include_router(usage_report_router, prefix="/api/admin", tags=["admin-usage"])

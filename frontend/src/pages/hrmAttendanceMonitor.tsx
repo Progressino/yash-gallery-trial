@@ -116,7 +116,7 @@ export function AttendanceMonitorReport({
       <div>
         <h3 className="font-semibold text-gray-800">Attendance & Work Monitor</h3>
         <p className="text-xs text-gray-500">
-          Punch In and Punch Out are recorded here. In and Out, Office Start and Work Start are on one screen.
+          Fingerprint punches from the attendance machine show here, and someone can also punch from this screen.
           Until the first punch of the day is saved, people stay <b>Not synced</b> (never forced Absent).
         </p>
         <p className="text-[11px] text-gray-400 mt-1">

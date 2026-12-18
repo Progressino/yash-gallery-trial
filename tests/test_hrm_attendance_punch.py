@@ -165,3 +165,61 @@ def test_attendance_code_must_be_unique():
     _employees()
     with pytest.raises(ValueError, match="already used"):
         hrm_db.create_employee({"name": "Another Vikash", "biometric_code": "125"})
+
+
+def test_fingerprint_machine_punch_shows_in_and_out():
+    vikash, _farhan = _employees()
+    from backend.services.hrm_attendance_monitor import attendance_monitor_dashboard
+    from backend.services.hrm_device_push import ingest_attlog
+
+    body = (
+        "000000125\t2026-12-18 08:29:00\t0\t1\n"
+        "000000125\t2026-12-18 17:34:00\t0\t1\n"
+    )
+    assert ingest_attlog("YGJAIPUR", body, "15") == "OK:2"
+    assert ingest_attlog("YGJAIPUR", body, "15") == "OK:2"
+
+    board = attendance_monitor_dashboard(work_date="2026-12-18")
+    row = next(r for r in board["rows"] if r["employee_id"] == vikash["id"])
+    assert row["attendance_status"] == "Present"
+    assert row["biometric_in"].endswith("08:29:00")
+    assert row["biometric_out"].endswith("17:34:00")
+    assert row["attendance_open"] is False
+
+    saved = hrm_db._connect()
+    try:
+        count = saved.execute("SELECT COUNT(*) FROM hrm_biometric_punches").fetchone()[0]
+    finally:
+        saved.close()
+    assert count == 2
+
+
+def test_iclock_accepts_machine_without_login(monkeypatch):
+    _employees()
+    from starlette.testclient import TestClient
+    from backend.main import app
+
+    client = TestClient(app)
+    hello = client.get("/iclock/cdata", params={"SN": "YG1", "options": "all"})
+    assert hello.status_code == 200
+    assert "GET OPTION FROM: YG1" in hello.text
+    assert "AttLog" in hello.text
+
+    posted = client.post(
+        "/iclock/cdata",
+        params={"SN": "YG1", "table": "ATTLOG", "Stamp": "9"},
+        content="125\t2026-12-18 09:10:00\t1\t1\n9999\t2026-12-18 09:11:00\t0\t1\n",
+    )
+    assert posted.status_code == 200
+    assert posted.text == "OK:2"
+
+    ignored = client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "YG1", "table": "OPERLOG"},
+        content="FP\tfinger-template",
+    )
+    assert ignored.status_code == 200
+    assert ignored.text == "OK"
+
+    board = client.get("/iclock/getrequest", params={"SN": "YG1"})
+    assert board.text == "OK"

@@ -61,7 +61,13 @@ def ensure_attendance_tables(conn=None) -> None:
                 note            TEXT DEFAULT ''
             );
             INSERT OR IGNORE INTO hrm_biometric_sync_state(id, note)
-            VALUES (1, 'Waiting for biometric device / import configuration');
+            VALUES (1, 'Waiting for the fingerprint machine');
+            CREATE TABLE IF NOT EXISTS hrm_biometric_devices (
+                sn                TEXT PRIMARY KEY,
+                last_attlog_stamp TEXT DEFAULT '0',
+                last_seen_at      TEXT DEFAULT '',
+                note              TEXT DEFAULT ''
+            );
             """
         )
         if owns:
@@ -78,17 +84,23 @@ def _sync_state(conn) -> dict:
 
 
 def _in_out_times(punches: list[dict]) -> tuple[str, str, bool]:
-    """First IN, last OUT, and whether the person is currently punched in."""
+    """First IN, last OUT, and whether the person is currently punched in.
+
+    A fingerprint machine often marks every scan as check-in. Once the last scan
+    is at least 3 hours after the first, that last scan is shown as Out.
+    """
     if not punches:
         return "", "", False
     ins = [p for p in punches if str(p.get("punch_type") or "").lower() in ("in", "i")]
     outs = [p for p in punches if str(p.get("punch_type") or "").lower() in ("out", "o")]
+    first = str(punches[0].get("punch_at") or "")
+    last = str(punches[-1].get("punch_at") or "")
     if ins or outs:
-        bio_in = str(ins[0]["punch_at"]) if ins else ""
+        bio_in = str(ins[0]["punch_at"]) if ins else first
         bio_out = str(outs[-1]["punch_at"]) if outs else ""
     else:
-        bio_in = str(punches[0]["punch_at"])
-        bio_out = str(punches[-1]["punch_at"]) if len(punches) > 1 else ""
+        bio_in = first
+        bio_out = last if len(punches) > 1 else ""
     if bio_out and bio_out == bio_in:
         bio_out = ""
     last_type = str(punches[-1].get("punch_type") or "").lower()
@@ -98,6 +110,15 @@ def _in_out_times(punches: list[dict]) -> tuple[str, str, bool]:
         open_punch = False
     else:
         open_punch = len(punches) % 2 == 1
+    if not bio_out and last and last != bio_in:
+        try:
+            start = datetime.strptime(bio_in[:19], "%Y-%m-%d %H:%M:%S")
+            end = datetime.strptime(last[:19], "%Y-%m-%d %H:%M:%S")
+            if (end - start).total_seconds() >= 3 * 3600:
+                bio_out = last
+                open_punch = False
+        except ValueError:
+            pass
     return bio_in, bio_out, open_punch
 
 
@@ -494,6 +515,19 @@ def send_attendance_reminder(
         conn.close()
 
 
+def _code_variants(code: str) -> list[str]:
+    """Machine numbers arrive zero-padded. 000000125 and 125 are the same person."""
+    text = str(code or "").strip()
+    if not text:
+        return []
+    variants = [text]
+    if text.isdigit():
+        bare = str(int(text))
+        if bare not in variants:
+            variants.append(bare)
+    return variants
+
+
 def import_biometric_punches(rows: list[dict], *, source: str = "import", actor: str = "") -> dict:
     """Import punch rows: each needs biometric_code or employee_id + punch_at."""
     conn = H._connect()
@@ -502,34 +536,47 @@ def import_biometric_punches(rows: list[dict], *, source: str = "import", actor:
         inserted = 0
         mapped = 0
         skipped = 0
+        unknown: list[str] = []
         for r in rows:
             code = str(r.get("biometric_code") or r.get("emp_code") or "").strip()
+            variants = _code_variants(code)
+            stored_code = variants[-1] if variants else code
             eid = r.get("employee_id")
-            punch_at = H._parse_clock(str(r.get("punch_at") or "")) or str(r.get("punch_at") or "").strip()
+            try:
+                punch_at = H._parse_clock(str(r.get("punch_at") or "")) or str(r.get("punch_at") or "").strip()
+            except ValueError:
+                continue
             if not punch_at:
                 continue
-            if not eid and code:
+            if not eid and variants:
+                marks = ",".join("?" for _ in variants)
+                lowered = [v.lower() for v in variants]
                 er = conn.execute(
-                    """SELECT id FROM employees
+                    f"""SELECT id, COALESCE(biometric_code,'') AS biometric_code FROM employees
                        WHERE status='Active' AND (
-                         LOWER(TRIM(COALESCE(biometric_code,'')))=LOWER(TRIM(?))
-                         OR LOWER(TRIM(emp_code))=LOWER(TRIM(?))
+                         LOWER(TRIM(COALESCE(biometric_code,''))) IN ({marks})
+                         OR LOWER(TRIM(emp_code)) IN ({marks})
                        ) LIMIT 1""",
-                    (code, code),
+                    lowered + lowered,
                 ).fetchone()
                 if er:
                     eid = int(er["id"])
+                    if str(er["biometric_code"] or "").strip():
+                        stored_code = str(er["biometric_code"]).strip()
                     mapped += 1
+                elif stored_code not in unknown:
+                    unknown.append(stored_code)
             duplicate = None
             if eid:
                 duplicate = conn.execute(
                     "SELECT id FROM hrm_biometric_punches WHERE employee_id=? AND punch_at=? LIMIT 1",
                     (int(eid), punch_at),
                 ).fetchone()
-            if not duplicate and code:
+            if not duplicate and variants:
+                marks = ",".join("?" for _ in variants)
                 duplicate = conn.execute(
-                    "SELECT id FROM hrm_biometric_punches WHERE biometric_code=? AND punch_at=? LIMIT 1",
-                    (code, punch_at),
+                    f"SELECT id FROM hrm_biometric_punches WHERE biometric_code IN ({marks}) AND punch_at=? LIMIT 1",
+                    [*variants, punch_at],
                 ).fetchone()
             if duplicate:
                 skipped += 1
@@ -540,22 +587,37 @@ def import_biometric_punches(rows: list[dict], *, source: str = "import", actor:
                    VALUES (?,?,?,?,?)""",
                 (
                     int(eid) if eid else None,
-                    code or str(eid or ""),
+                    stored_code or str(eid or ""),
                     punch_at,
                     str(r.get("punch_type") or ""),
                     source,
                 ),
             )
             inserted += 1
+        unknown_note = ""
+        if unknown:
+            shown = ", ".join(unknown[:8])
+            extra = f" +{len(unknown) - 8}" if len(unknown) > 8 else ""
+            unknown_note = f". Unknown attendance codes: {shown}{extra}"
         stamp = H._now_iso()
         conn.execute(
             """UPDATE hrm_biometric_sync_state
                SET last_sync_at=?, last_ok_at=?, last_error='', note=?
                WHERE id=1""",
-            (stamp, stamp, f"Imported {inserted} punches ({skipped} already saved) by {actor or 'system'}"),
+            (
+                stamp,
+                stamp,
+                f"Imported {inserted} punches ({skipped} already saved) by {actor or 'system'}{unknown_note}",
+            ),
         )
         conn.commit()
-        return {"ok": True, "inserted": inserted, "skipped": skipped, "mapped_employees": mapped}
+        return {
+            "ok": True,
+            "inserted": inserted,
+            "skipped": skipped,
+            "mapped_employees": mapped,
+            "unknown_codes": unknown,
+        }
     except Exception as e:
         _log.exception("biometric import failed")
         try:
