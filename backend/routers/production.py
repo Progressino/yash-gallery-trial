@@ -2291,7 +2291,12 @@ def get_mrp_lines_for_so(so_number: str = ''):
         mrp_qty = float(commit.get('mrp_qty') or 0)
         if mrp_qty <= 0:
             mrp_qty = so_net_req
-        remaining = round(max(0.0, mrp_qty - po_c - jo_c), 3)
+        if so_number:
+            from ..services.receive_control import uncovered_qty
+
+            remaining = uncovered_qty(so_number, code, mrp_qty)
+        else:
+            remaining = round(max(0.0, mrp_qty - po_c - jo_c), 3)
         if remaining <= 1e-9:
             continue
         stock = round(float(mat.get('stock') or 0), 3)

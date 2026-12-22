@@ -4365,6 +4365,29 @@ def record_mrp_jo_commitment(so_number: str, fabric_code: str, fabric_qty: float
     conn.close()
 
 
+def release_mrp_po_commitment(so_number: str, material_code: str, qty: float) -> None:
+    if not (so_number or "").strip() or not (material_code or "").strip():
+        return
+    amount = float(qty or 0)
+    if amount <= 0:
+        return
+    conn = _connect()
+    row = conn.execute(
+        "SELECT id, mrp_qty, po_committed_qty, jo_committed_qty FROM mrp_material_commitments WHERE so_number=? AND material_code=?",
+        (so_number.strip(), material_code.strip()),
+    ).fetchone()
+    if row:
+        new_po = max(0.0, float(row["po_committed_qty"] or 0) - amount)
+        mrp = float(row["mrp_qty"] or 0)
+        conn.execute(
+            """UPDATE mrp_material_commitments SET po_committed_qty=?, status=?, updated_at=datetime('now')
+            WHERE id=?""",
+            (new_po, _commitment_status(mrp, new_po, row["jo_committed_qty"]), row["id"]),
+        )
+    conn.commit()
+    conn.close()
+
+
 def release_mrp_jo_commitment(so_number: str, fabric_code: str, fabric_qty: float) -> None:
     if not (so_number or "").strip() or not (fabric_code or "").strip():
         return

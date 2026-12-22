@@ -13,7 +13,7 @@ type PRSubTab = 'list' | 'new' | 'from-mrp'
 interface Stats { open_prs: number; open_pos: number; open_jwos: number; pending_grns: number; total_suppliers: number; total_processors: number }
 interface Supplier { id: number; supplier_code: string; supplier_name: string; supplier_type: string; contact_person: string; email: string; phone: string; payment_terms: string; active: number }
 interface Processor { id: number; processor_code: string; processor_name: string; processor_type: string; contact_person: string; phone: string }
-interface PRLine { id: number; material_code: string; material_name: string; material_type: string; required_qty: number; po_qty: number; unit: string; required_by_date: string }
+interface PRLine { id: number; material_code: string; material_name: string; material_type: string; required_qty: number; po_qty: number; unit: string; required_by_date: string; converted_qty?: number; pending_qty?: number; line_status?: string; linked_docs?: { doc_type: string; doc_number: string; qty: number; status: string }[] }
 interface PR { id: number; pr_number: string; pr_date: string; requested_by: string; department: string; priority: string; status: string; so_reference: string; pr_type: string; source: string; required_by_date: string; lines: PRLine[] }
 interface PO {
   id: number
@@ -122,9 +122,9 @@ const fmtMoney = fmtRate
 const fmt = fmtMoney
 
 const statusColor = (s: string) => {
-  if (['Approved', 'Received', 'Verified', 'Posted', 'Closed', 'Completed'].includes(s)) return 'bg-green-100 text-green-700'
+  if (['Approved', 'Received', 'Verified', 'Posted', 'Closed', 'Completed', 'Fully Converted'].includes(s)) return 'bg-green-100 text-green-700'
   if (['Draft', 'Pending Approval', 'Issue Pending'].includes(s)) return 'bg-yellow-100 text-yellow-700'
-  if (['Partial PO', 'Partially Issued', 'Partially Received'].includes(s)) return 'bg-orange-100 text-orange-700'
+  if (['Partial PO', 'Partially Issued', 'Partially Received', 'Partially Converted'].includes(s)) return 'bg-orange-100 text-orange-700'
   if (['PO Created', 'Sent to Supplier', 'In Process', 'Confirmed', 'Issued to Processor'].includes(s)) return 'bg-blue-100 text-blue-700'
   if (['Rejected', 'Cancelled'].includes(s)) return 'bg-red-100 text-red-700'
   return 'bg-gray-100 text-gray-600'
@@ -1127,6 +1127,8 @@ void buildGatePasePrintHTML
 
 export default function Purchase() {
   const qc = useQueryClient()
+  const authUser = useAuth(s => s.user)
+  const canApprove = mayAccessErpAdmin(authUser)
   const [tab, setTab] = useState<Tab>('dashboard')
   useTrackTab(tab)
   const [expanded, setExpanded] = useState<number | null>(null)
@@ -1231,6 +1233,9 @@ export default function Purchase() {
   const [showGRNForm, setShowGRNForm] = useState(false)
   const [grnForm, setGRNForm] = useState({ grn_type: 'PO Receipt', reference_number: '', party_name: '', challan_no: '', invoice_no: '', vehicle_no: '', transporter: '', warehouse: '', remarks: '' })
   const [grnLines, setGRNLines] = useState<{ material_code: string; material_name: string; po_qty?: number; received_qty: number; accepted_qty: number; rejected_qty: number; unit: string; rate: number; qc_status: string }[]>([])
+  const [grnBalance, setGrnBalance] = useState<Record<string, number | string | null>[]>([])
+  const [grnTolerance, setGrnTolerance] = useState(10)
+  const [excessReason, setExcessReason] = useState('')
   // MIN form
   const [showMINForm, setShowMINForm] = useState(false)
   const [minForm, setMINForm] = useState({ jwo_reference: '', so_reference: '', from_location: 'Grey Warehouse', to_location: '', to_vendor: '', issued_by: '', remarks: '' })
@@ -1369,7 +1374,9 @@ export default function Purchase() {
       }
       setGeneratedPRs(created)
       qc.invalidateQueries({ queryKey: ['prs'] }); invalidate()
-    } catch { /* ignore */ }
+    } catch (err: unknown) {
+      alert(apiDetail(err, 'Could not generate the requisition. Existing orders or open requisitions may already cover this requirement.'))
+    }
     setGeneratingPRs(false)
   }
 
@@ -1599,6 +1606,8 @@ export default function Purchase() {
         }))
         try {
           const bal = await api.get(`/purchase/po/${encodeURIComponent(po.po_number)}/receive-balance`)
+          setGrnBalance(bal.data?.lines || [])
+          if (bal.data?.tolerance_pct != null) setGrnTolerance(Number(bal.data.tolerance_pct))
           if (bal.data?.grn_blocked) {
             setGrnAutoError(`PO ${po.po_number} is ${bal.data.status} — GRN blocked`)
             setGrnAutoLoading(false); return
@@ -1620,6 +1629,7 @@ export default function Purchase() {
         }))
         try {
           const bal = await api.get(`/purchase/jwo/${encodeURIComponent(jwo.jwo_number)}/receive-balance`)
+          setGrnBalance(bal.data?.lines || [])
           if (bal.data?.grn_blocked) {
             setGrnAutoError(`JWO ${jwo.jwo_number} is ${bal.data.status} — GRN blocked`)
             setGrnAutoLoading(false); return
@@ -1863,19 +1873,22 @@ export default function Purchase() {
                           <table className="w-full text-xs">
                             <thead><tr className="text-gray-400 uppercase text-left border-b">
                               <th className="pb-1">Material</th><th className="pb-1">Type</th>
-                              <th className="pb-1 text-right">Required Qty</th><th className="pb-1 text-right">PO Created</th>
-                              <th className="pb-1 text-right">Pending</th><th className="pb-1 text-right">Unit</th>
+                              <th className="pb-1 text-right">Required Qty</th><th className="pb-1 text-right">Converted</th>
+                              <th className="pb-1 text-right">Pending</th><th className="pb-1">Status</th><th className="pb-1">Linked PO / JO</th><th className="pb-1 text-right">Unit</th>
                             </tr></thead>
                             <tbody>
                               {pr.lines.map(l => {
-                                const pending = Math.max(0, l.required_qty - (l.po_qty || 0))
+                                const pending = l.pending_qty ?? Math.max(0, l.required_qty - (l.po_qty || 0))
+                                const linked = (l.linked_docs || []).filter(d => d.status !== 'Cancelled').map(d => `${d.doc_number} (${d.qty})`).join(', ')
                                 return (
                                   <tr key={l.id} className="border-t border-gray-50">
                                     <td className="py-1.5 font-medium text-gray-800">{l.material_name || l.material_code}</td>
                                     <td className="py-1.5 text-gray-500">{l.material_type}</td>
                                     <td className="py-1.5 text-right">{l.required_qty}</td>
-                                    <td className="py-1.5 text-right text-blue-600">{l.po_qty || 0}</td>
+                                    <td className="py-1.5 text-right text-blue-600">{l.converted_qty ?? l.po_qty ?? 0}</td>
                                     <td className={`py-1.5 text-right font-semibold ${pending > 0 ? 'text-red-500' : 'text-green-600'}`}>{pending}</td>
+                                    <td className="py-1.5 text-gray-600">{l.line_status || (pending > 0 ? 'Open' : 'Fully Converted')}</td>
+                                    <td className="py-1.5 text-gray-600">{linked || '—'}</td>
                                     <td className="py-1.5 text-right text-gray-500">{l.unit}</td>
                                   </tr>
                                 )
@@ -1883,7 +1896,7 @@ export default function Purchase() {
                             </tbody>
                           </table>
                         </div>
-                        {['Approved', 'Partial PO', 'PO Created'].includes(pr.status) && totalPending > 0 && (
+                        {['Approved', 'Partial PO', 'PO Created', 'Partially Converted', 'Fully Converted'].includes(pr.status) && totalPending > 0 && (
                           <div className="border-t pt-4">
                             {showCreatePO !== pr.id ? (
                               <button onClick={() => openCreatePO(pr)}
@@ -2622,8 +2635,17 @@ export default function Purchase() {
           <div className="flex justify-between items-center flex-wrap gap-2">
             <select value={filterStatus} onChange={e => setFilterStatus(e.target.value)} className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm">
               <option value="">All</option>
-              {['Draft','Verified','Posted'].map(s => <option key={s}>{s}</option>)}
+              {['Draft','Pending Approval','Approved','Verified','Posted'].map(s => <option key={s}>{s}</option>)}
             </select>
+            {canApprove && (
+              <label className="text-xs text-gray-600 flex items-center gap-1">
+                PO excess tolerance %
+                <input type="number" min={10} max={15} step={1} value={grnTolerance}
+                  onChange={e => setGrnTolerance(Number(e.target.value))}
+                  onBlur={() => { void api.put('/purchase/settings/po-excess-tolerance', { tolerance_pct: grnTolerance }).catch((err: unknown) => alert(apiDetail(err, 'Tolerance must be between 10 and 15'))) }}
+                  className="border rounded px-2 py-1 w-16" />
+              </label>
+            )}
             <div className="flex items-center gap-2">
               {/* ── Gate Inward (GIN) scanner + autocomplete widget ── */}
               <div className="relative flex items-center gap-2 bg-blue-50 border border-blue-200 rounded-lg px-3 py-1.5">
@@ -2782,7 +2804,56 @@ export default function Purchase() {
                 </table>
               </div>
               <div className="flex gap-2">
-                <button onClick={() => createGRNMut.mutate({ ...grnForm, lines: grnLines.map(l => ({ ...l, amount: l.accepted_qty * l.rate })) })}
+                {grnForm.grn_type === 'JWO Receipt' && grnBalance.length > 0 && (
+                  <div className="text-xs bg-slate-50 border rounded-lg p-3 space-y-1">
+                    {grnBalance.map(bl => {
+                      const code = String(bl.material_code || '')
+                      const incoming = grnLines.find(l => l.material_code === code)?.accepted_qty || 0
+                      const already = Number(bl.actual_received_qty || 0)
+                      const actual = already + incoming
+                      const expected = Number(bl.expected_output_qty || 0)
+                      const issued = Number(bl.grey_issued_qty || 0)
+                      const shrink = issued > 0 ? ((issued - actual) / issued) * 100 : null
+                      return (
+                        <p key={code}>
+                          {code}: Expected output {expected} · Actual received {actual} · Excess/Short {(actual - expected).toFixed(3)}
+                          {issued > 0 ? ` · Grey issued ${issued} · Actual shrinkage ${shrink?.toFixed(2)}%` : ''}
+                        </p>
+                      )
+                    })}
+                    <p className="text-gray-500">A higher printed quantity from lower shrinkage can be received. The job order and the confirmed grey issue stay unchanged.</p>
+                  </div>
+                )}
+                {grnForm.grn_type === 'PO Receipt' && grnBalance.length > 0 && (
+                  <div className="text-xs bg-slate-50 border rounded-lg p-3 space-y-1">
+                    {grnBalance.map(bl => {
+                      const code = String(bl.material_code || '')
+                      const incoming = grnLines.find(l => l.material_code === code)?.accepted_qty || 0
+                      const ordered = Number(bl.ordered_qty || bl.po_qty || 0)
+                      const actual = Number(bl.actual_received_qty || 0) + incoming
+                      const excess = Math.max(0, actual - ordered)
+                      const pct = ordered > 0 ? (excess / ordered) * 100 : 0
+                      return (
+                        <p key={code}>
+                          {code}: Ordered {ordered} · Actual received {actual} · Excess {excess.toFixed(3)} ({pct.toFixed(2)}%) · Tolerance {grnTolerance}%
+                        </p>
+                      )
+                    })}
+                    {grnBalance.some(bl => {
+                      const code = String(bl.material_code || '')
+                      const incoming = grnLines.find(l => l.material_code === code)?.accepted_qty || 0
+                      const ordered = Number(bl.ordered_qty || 0)
+                      const actual = Number(bl.actual_received_qty || 0) + incoming
+                      return ordered > 0 && actual > ordered * (1 + grnTolerance / 100) + 1e-6
+                    }) && (
+                      <label className="block text-amber-800">
+                        Excess is beyond {grnTolerance}%. Stock stays unchanged until approval and confirmation.
+                        <input value={excessReason} onChange={e => setExcessReason(e.target.value)} placeholder="Reason for excess" className="mt-1 w-full border rounded px-2 py-1.5" />
+                      </label>
+                    )}
+                  </div>
+                )}
+                <button onClick={() => createGRNMut.mutate({ ...grnForm, excess_reason: excessReason, lines: grnLines.map(l => ({ ...l, amount: l.accepted_qty * l.rate })) })}
                   disabled={createGRNMut.isPending} className="px-4 py-2 bg-[#002B5B] text-white rounded-lg text-sm font-medium disabled:opacity-50">
                   {createGRNMut.isPending ? 'Saving…' : 'Create GRN'}
                 </button>
@@ -2810,6 +2881,14 @@ export default function Purchase() {
                     {grn.status === 'Draft' && (
                       <button onClick={e => { e.stopPropagation(); verifyGRNMut.mutate({ id: grn.id, status: 'Verified' }) }}
                         className="text-xs px-2 py-0.5 bg-green-50 text-green-700 rounded hover:bg-green-100">Verify</button>
+                    )}
+                    {grn.status === 'Pending Approval' && canApprove && (
+                      <button onClick={e => { e.stopPropagation(); api.post(`/purchase/grn/${grn.id}/approve-excess`).then(() => qc.invalidateQueries({ queryKey: ['grns'] })).catch((err: unknown) => alert(apiDetail(err, 'Could not approve'))) }}
+                        className="text-xs px-2 py-0.5 bg-amber-50 text-amber-800 rounded">Approve excess</button>
+                    )}
+                    {grn.status === 'Approved' && (
+                      <button onClick={e => { e.stopPropagation(); api.post(`/purchase/grn/${grn.id}/confirm-excess`).then(() => { qc.invalidateQueries({ queryKey: ['grns'] }); invalidate() }).catch((err: unknown) => alert(apiDetail(err, 'Could not confirm'))) }}
+                        className="text-xs px-2 py-0.5 bg-green-50 text-green-700 rounded">Confirm receipt</button>
                     )}
                     {!['Cancelled', 'Rejected'].includes(grn.status) && (
                       <button onClick={e => {

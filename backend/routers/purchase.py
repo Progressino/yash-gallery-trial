@@ -9,6 +9,7 @@ from ..db.purchase_db import (
     list_pos, create_po, update_po_status, update_po,
     list_jwos, create_jwo, update_jwo_status, update_jwo, get_po_by_number, get_jwo_by_number,
     list_grns, create_grn, update_grn_status, get_po_receive_balance, get_jwo_receive_balance,
+    approve_excess_grn, confirm_excess_grn,
     list_mins, create_min, update_min_status, get_min_by_number,
     list_gate_passes, create_gate_pass, get_gate_pass_by_number,
     get_purchase_stats,
@@ -186,6 +187,7 @@ class GRNIn(BaseModel):
     warehouse: Optional[str] = ''
     so_reference: Optional[str] = ''
     remarks: Optional[str] = ''
+    excess_reason: Optional[str] = ''
     lines: List[GRNLineIn] = []
 
 class StatusUpdate(BaseModel):
@@ -232,7 +234,10 @@ def get_prs(status: Optional[str] = None):
 
 @router.post("/pr")
 def post_pr(body: PRIn):
-    num = create_pr(body.model_dump())
+    try:
+        num = create_pr(body.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return {"pr_number": num}
 
 @router.post("/pr/{prid}/approve")
@@ -317,7 +322,10 @@ def get_jwos(status: Optional[str] = None):
 
 @router.post("/jwo")
 def post_jwo(body: JWOIn):
-    num = create_jwo(body.model_dump())
+    try:
+        num = create_jwo(body.model_dump())
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     issue_note = None
     try:
         from ..db.purchase_db import get_jwo_by_number
@@ -559,8 +567,54 @@ def post_grn(body: GRNIn):
 
 @router.patch("/grn/{grnid}/verify")
 def patch_grn_verify(grnid: int, body: GRNVerify):
-    update_grn_status(grnid, body.status, body.qc_checked_by or '')
+    try:
+        update_grn_status(grnid, body.status, body.qc_checked_by or '')
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return {"ok": True}
+
+
+@router.post("/grn/{grnid}/approve-excess")
+def post_approve_excess_grn(grnid: int, request: Request):
+    from ..services.min_tolerance import may_approve
+
+    if not may_approve(str(_auth(request).get("role", "") or "")):
+        raise HTTPException(status_code=403, detail="Only Manager / Admin can approve excess receiving.")
+    try:
+        approve_excess_grn(grnid, _actor(request))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"ok": True}
+
+
+@router.post("/grn/{grnid}/confirm-excess")
+def post_confirm_excess_grn(grnid: int, request: Request):
+    try:
+        confirm_excess_grn(grnid, _actor(request))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"ok": True}
+
+
+@router.get("/settings/po-excess-tolerance")
+def get_po_excess_tolerance():
+    from ..services.receive_control import get_po_excess_tolerance_pct
+
+    return {"tolerance_pct": get_po_excess_tolerance_pct()}
+
+
+@router.put("/settings/po-excess-tolerance")
+def put_po_excess_tolerance(body: dict, request: Request):
+    from ..services.min_tolerance import may_approve
+    from ..services.receive_control import set_po_excess_tolerance_pct
+
+    if not may_approve(str(_auth(request).get("role", "") or "")):
+        raise HTTPException(status_code=403, detail="Only Manager / Admin can change the excess tolerance.")
+    try:
+        pct = set_po_excess_tolerance_pct(float(body.get("tolerance_pct")))
+    except (TypeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"tolerance_pct": pct}
 # ── Gate Pass ──────────────────────────────────────────────────────────────
 class GPLineIn(BaseModel):
     material_code: str

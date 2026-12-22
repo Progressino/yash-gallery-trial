@@ -493,6 +493,9 @@ def init_db():
         "ALTER TABLE jwo_lines ADD COLUMN original_output_qty REAL",
         "ALTER TABLE jwo_lines ADD COLUMN variance_reason TEXT DEFAULT ''",
         "ALTER TABLE jwo_lines ADD COLUMN variance_remarks TEXT DEFAULT ''",
+        "ALTER TABLE grn_headers ADD COLUMN excess_reason TEXT DEFAULT ''",
+        "ALTER TABLE grn_headers ADD COLUMN excess_approved_by TEXT DEFAULT ''",
+        "ALTER TABLE grn_headers ADD COLUMN excess_approved_at TEXT DEFAULT ''",
     ]:
         try: conn.execute(sql)
         except: pass
@@ -621,9 +624,17 @@ def list_prs(status=None):
         d = dict(r)
         d['lines'] = [dict(l) for l in conn.execute("SELECT * FROM pr_lines WHERE pr_id=?", (d['id'],)).fetchall()]
         result.append(d)
-    conn.close(); return result
+    conn.close()
+    from ..services.receive_control import enrich_pr
+    return [enrich_pr(d) for d in result]
 
 def create_pr(data: dict):
+    so_ref = (data.get("so_reference") or "").strip()
+    if so_ref:
+        from ..services.receive_control import assert_requisition_qty_available
+
+        for ln in data.get("lines") or []:
+            assert_requisition_qty_available(so_ref, ln.get("material_code", ""), float(ln.get("required_qty") or 0))
     conn = _connect()
     num = _next_num(conn, 'pr_headers', 'pr_number', 'PR')
     conn.execute("""INSERT INTO pr_headers(pr_number,pr_date,requested_by,department,priority,status,so_reference,pr_type,source,required_by_date,notes)
@@ -681,10 +692,15 @@ def create_pos_from_pr(pr_id: int, lines_data: list, delivery_date: str = '', pa
     pr = dict(pr)
     so_ref = (pr.get("so_reference") or "").strip()
     if so_ref:
-        from ..db.production_db import check_mrp_po_commitment
+        from ..services.receive_control import assert_requisition_qty_available
 
         for ld in lines_data:
-            check_mrp_po_commitment(so_ref, ld.get("material_code", ""), float(ld.get("qty") or 0))
+            assert_requisition_qty_available(
+                so_ref,
+                ld.get("material_code", ""),
+                float(ld.get("qty") or 0),
+                exclude_pr_id=int(pr_id),
+            )
     po_numbers = []
     for (sup_id, sup_name), lines in by_supplier.items():
         num = _next_num(conn, 'po_headers', 'po_number', 'PO')
@@ -732,6 +748,9 @@ def create_pos_from_pr(pr_id: int, lines_data: list, delivery_date: str = '', pa
     conn.execute("UPDATE pr_headers SET status=? WHERE id=?", ('PO Created' if all_covered else 'Partial PO', pr_id))
     conn.commit()
     conn.close()
+    from ..services.receive_control import refresh_pr_conversion
+
+    refresh_pr_conversion(pr.get("pr_number") or "")
     if so_ref:
         from ..db.production_db import record_mrp_po_commitment
 
@@ -772,17 +791,41 @@ def update_po_status(poid: int, status: str):
         raise
     except Exception:
         pass
-    conn = _connect(); conn.execute("UPDATE po_headers SET status=? WHERE id=?", (status, poid))
+    conn = _connect()
+    prev = conn.execute("SELECT po_number, status, so_reference, pr_reference FROM po_headers WHERE id=?", (poid,)).fetchone()
+    lines = [dict(r) for r in conn.execute("SELECT material_code, po_qty FROM po_lines WHERE po_id=?", (poid,)).fetchall()] if prev else []
+    conn.execute("UPDATE po_headers SET status=? WHERE id=?", (status, poid))
     conn.commit(); conn.close()
+    if prev and status == "Cancelled" and (prev["status"] or "") != "Cancelled":
+        from ..services.receive_control import refresh_pr_conversion
+        from ..db.production_db import release_mrp_po_commitment
+
+        so_ref = (prev["so_reference"] or "").strip()
+        for ln in lines:
+            if so_ref:
+                release_mrp_po_commitment(so_ref, ln.get("material_code") or "", float(ln.get("po_qty") or 0))
+        refresh_pr_conversion(prev["pr_reference"] or "")
 
 def create_po(data: dict):
     so_ref = (data.get("so_reference") or "").strip()
     lines = data.get("lines", [])
+    pr_ref = (data.get("pr_reference") or "").strip()
+    exclude_pr_id = None
+    if pr_ref:
+        conn = _connect()
+        prow = conn.execute("SELECT id FROM pr_headers WHERE pr_number=?", (pr_ref,)).fetchone()
+        conn.close()
+        exclude_pr_id = int(prow["id"]) if prow else None
     if so_ref:
-        from ..db.production_db import check_mrp_po_commitment, record_mrp_po_commitment
+        from ..services.receive_control import assert_requisition_qty_available
 
         for ln in lines:
-            check_mrp_po_commitment(so_ref, ln.get("material_code", ""), float(ln.get("po_qty") or 0))
+            assert_requisition_qty_available(
+                so_ref,
+                ln.get("material_code", ""),
+                float(ln.get("po_qty") or 0),
+                exclude_pr_id=exclude_pr_id,
+            )
     conn = _connect()
     num = _next_num(conn, 'po_headers', 'po_number', 'PO')
 
@@ -827,6 +870,10 @@ def create_po(data: dict):
         from ..db.production_db import record_mrp_po_commitment
 
         record_mrp_po_commitment(so_ref, lines, doc_ref=num)
+    if data.get("pr_reference"):
+        from ..services.receive_control import refresh_pr_conversion
+
+        refresh_pr_conversion(str(data.get("pr_reference") or ""))
     try:
         from ..db import document_audit_db as _audit
 
@@ -885,13 +932,12 @@ def update_po(poid: int, data: dict):
 
 def mark_pr_lines_ordered(pr_id: int, updates: list):
     conn = _connect()
-    for u in updates:
-        conn.execute("UPDATE pr_lines SET po_qty = po_qty + ? WHERE pr_id=? AND material_code=?",
-            (u['qty'], pr_id, u['material_code']))
-    all_lines = conn.execute("SELECT required_qty, po_qty FROM pr_lines WHERE pr_id=?", (pr_id,)).fetchall()
-    all_covered = all((l['po_qty'] or 0) >= (l['required_qty'] or 0) for l in all_lines)
-    conn.execute("UPDATE pr_headers SET status=? WHERE id=?", ('PO Created' if all_covered else 'Partial PO', pr_id))
-    conn.commit(); conn.close()
+    pr = conn.execute("SELECT pr_number FROM pr_headers WHERE id=?", (pr_id,)).fetchone()
+    conn.close()
+    if pr:
+        from ..services.receive_control import refresh_pr_conversion
+
+        refresh_pr_conversion(pr["pr_number"] or "")
 
 # ── Job Work Orders ───────────────────────────────────────────────────────────
 def list_jwos(status=None):
@@ -1047,6 +1093,24 @@ def _patch_jwo_line_with_bom(line: dict) -> dict:
 
 
 def create_jwo(data: dict):
+    so_ref = (data.get("so_reference") or "").strip()
+    pr_ref = (data.get("pr_reference") or "").strip()
+    exclude_pr_id = None
+    if pr_ref:
+        conn = _connect()
+        prow = conn.execute("SELECT id FROM pr_headers WHERE pr_number=?", (pr_ref,)).fetchone()
+        conn.close()
+        exclude_pr_id = int(prow["id"]) if prow else None
+    if so_ref:
+        from ..services.receive_control import assert_requisition_qty_available
+
+        for ln in data.get("lines") or []:
+            assert_requisition_qty_available(
+                so_ref,
+                ln.get("output_material") or "",
+                float(ln.get("output_qty") or 0),
+                exclude_pr_id=exclude_pr_id,
+            )
     conn = _connect()
     num = _next_num(conn, 'jwo_headers', 'jwo_number', 'JWO')
     lines = data.get('lines', [])
@@ -1118,6 +1182,15 @@ def create_jwo(data: dict):
         )
     except Exception:
         pass
+    if so_ref:
+        from ..db.production_db import record_mrp_jo_commitment
+
+        for ln in lines:
+            record_mrp_jo_commitment(so_ref, ln.get("output_material") or "", float(ln.get("output_qty") or 0))
+    if pr_ref:
+        from ..services.receive_control import refresh_pr_conversion
+
+        refresh_pr_conversion(pr_ref)
     return num
 
 def sync_jwo_status(conn, jwo_id: int) -> str:
@@ -1187,7 +1260,7 @@ def sync_jwo_status(conn, jwo_id: int) -> str:
             if got + 0.05 < req:
                 full_issue = False
         rec = float(received.get(out_code, 0))
-        exp = float(ln.get("output_qty") or 0)
+        exp = float(ln.get("expected_output_qty") or ln.get("output_qty") or 0)
         if rec > 0.05:
             any_recv = True
         if exp > 0.05 and rec + 0.05 < exp:
@@ -1261,9 +1334,20 @@ def update_jwo_status(jwoid: int, status: str):
         except Exception:
             pass
     conn = _connect()
+    prev = conn.execute("SELECT jwo_number, status, so_reference, pr_reference FROM jwo_headers WHERE id=?", (jwoid,)).fetchone()
+    lines = [dict(r) for r in conn.execute("SELECT output_material, output_qty FROM jwo_lines WHERE jwo_id=?", (jwoid,)).fetchall()] if prev else []
     conn.execute("UPDATE jwo_headers SET status=? WHERE id=?", (new, jwoid))
     conn.commit()
     conn.close()
+    if prev and new == "Cancelled" and (prev["status"] or "") != "Cancelled":
+        from ..services.receive_control import refresh_pr_conversion
+        from ..db.production_db import release_mrp_jo_commitment
+
+        so_ref = (prev["so_reference"] or "").strip()
+        for ln in lines:
+            if so_ref:
+                release_mrp_jo_commitment(so_ref, ln.get("output_material") or "", float(ln.get("output_qty") or 0))
+        refresh_pr_conversion(prev["pr_reference"] or "")
 
 def update_jwo(jwoid: int, data: dict):
     try:
@@ -1359,7 +1443,7 @@ def _grn_accepted_for_po_line(conn, po_number: str, material_code: str, exclude_
     sql = """SELECT COALESCE(SUM(gl.accepted_qty),0) FROM grn_lines gl
         JOIN grn_headers gh ON gh.id = gl.grn_id
         WHERE gh.reference_number=? AND gl.material_code=?
-        AND gh.status NOT IN ('Cancelled','Rejected')"""
+        AND gh.grn_type='PO Receipt' AND gh.status NOT IN ('Cancelled','Rejected')"""
     params: list = [po_number, material_code]
     if exclude_grn_id:
         sql += " AND gh.id != ?"
@@ -1397,13 +1481,11 @@ def _validate_jwo_grn(conn, jwo_number: str, lines: list, exclude_grn_id: int | 
         if code not in jwo_lines:
             raise ValueError(f"Output material {code} is not on JWO {jwo_number}")
         jl = jwo_lines[code]
-        ordered = float(jl.get("output_qty") or 0)
-        already = _grn_accepted_for_jwo_line(conn, jwo_number, code, exclude_grn_id)
-        tol = tolerance_pct(jl.get("process_type", "SFG"), code)
         incoming = float(ln.get("accepted_qty") or ln.get("received_qty") or 0)
-        validate_receive_qty(
-            ordered, already, incoming, tol, doc_label=f"JWO {jwo_number} / {code}"
-        )
+        if incoming <= 0:
+            raise ValueError("Receive quantity must be greater than zero")
+        # Printed and dyed output may exceed the expected quantity when shrinkage
+        # is lower than the BOM. The job order quantity itself is not changed.
 
 
 def _maybe_close_jwo_after_grn(conn, jwo_number: str) -> None:
@@ -1506,18 +1588,21 @@ def _reverse_grn_inventory_sync(conn, grn_id: int, grn_number: str, data: dict) 
             _log.warning("JWO GRN reverse sync error: %s", e)
 
 
-def _validate_po_grn(conn, po_number: str, lines: list, exclude_grn_id: int | None = None) -> None:
-    from ..services.document_qty_control import tolerance_pct, validate_receive_qty
+def _validate_po_grn(conn, po_number: str, lines: list, exclude_grn_id: int | None = None) -> bool:
+    """Return True when any line is beyond the purchase excess tolerance and needs approval."""
+    from ..services.receive_control import get_po_excess_tolerance_pct, po_receive_picture
 
     po = conn.execute("SELECT * FROM po_headers WHERE po_number=?", (po_number,)).fetchone()
     if not po:
         raise ValueError(f"PO {po_number} not found")
-    if (po["status"] or "") in ("Closed", "Cancelled"):
-        raise ValueError(f"PO {po_number} is {po['status']} — further GRN not allowed")
+    if (po["status"] or "") == "Cancelled":
+        raise ValueError(f"PO {po_number} is Cancelled — further GRN not allowed")
     po_lines = {
         r["material_code"]: dict(r)
         for r in conn.execute("SELECT * FROM po_lines WHERE po_id=?", (po["id"],)).fetchall()
     }
+    tol = get_po_excess_tolerance_pct()
+    needs_approval = False
     for ln in lines or []:
         code = ln.get("material_code", "")
         if code not in po_lines:
@@ -1525,11 +1610,13 @@ def _validate_po_grn(conn, po_number: str, lines: list, exclude_grn_id: int | No
         pl = po_lines[code]
         ordered = float(pl.get("po_qty") or 0)
         already = _grn_accepted_for_po_line(conn, po_number, code, exclude_grn_id)
-        tol = tolerance_pct(pl.get("material_type", ""), code)
         incoming = float(ln.get("accepted_qty") or ln.get("received_qty") or 0)
-        validate_receive_qty(
-            ordered, already, incoming, tol, doc_label=f"PO {po_number} / {code}"
-        )
+        if incoming <= 0:
+            raise ValueError("Receive quantity must be greater than zero")
+        picture = po_receive_picture(ordered, already, incoming, tol)
+        if picture["needs_approval"]:
+            needs_approval = True
+    return needs_approval
 
 
 def _apply_po_grn_accepted(conn, po_number: str, lines: list, *, subtract: bool = False) -> None:
@@ -1563,8 +1650,7 @@ def _maybe_close_po_after_grn(conn, po_number: str) -> None:
             continue
         has_qty_line = True
         received = float(pl["grn_accepted_qty"] or 0)
-        tol = tolerance_pct(pl["material_type"] or "", pl["material_code"] or "")
-        if not po_should_auto_close(ordered, received, tol):
+        if received + 1e-6 < ordered:
             all_done = False
             break
     if all_done and has_qty_line:
@@ -1696,27 +1782,29 @@ def _post_grn_inventory_sync(conn, grn_id: int, grn_number: str, data: dict) -> 
 
 
 def get_po_receive_balance(po_number: str) -> dict | None:
-    from ..services.document_qty_control import max_allowed_receive, tolerance_pct
+    from ..services.receive_control import get_po_excess_tolerance_pct, po_receive_picture
 
     conn = _connect()
     po = conn.execute("SELECT * FROM po_headers WHERE po_number=?", (po_number,)).fetchone()
     if not po:
         conn.close()
         return None
+    tol = get_po_excess_tolerance_pct()
     lines_out = []
     for pl in conn.execute("SELECT * FROM po_lines WHERE po_id=?", (po["id"],)).fetchall():
         pl = dict(pl)
         ordered = float(pl.get("po_qty") or 0)
-        accepted = float(pl.get("grn_accepted_qty") or 0)
-        if accepted <= 0:
-            accepted = _grn_accepted_for_po_line(conn, po_number, pl["material_code"])
-        tol = tolerance_pct(pl.get("material_type", ""), pl["material_code"])
-        cap = max_allowed_receive(ordered, tol)
+        accepted = _grn_accepted_for_po_line(conn, po_number, pl["material_code"])
+        picture = po_receive_picture(ordered, accepted, 0, tol)
         lines_out.append({
             **pl,
             "grn_accepted_qty": accepted,
-            "max_receive_qty": cap,
-            "balance_qty": round(max(0.0, cap - accepted), 6),
+            "ordered_qty": ordered,
+            "actual_received_qty": accepted,
+            "excess_qty": picture["excess_qty"],
+            "excess_pct": picture["excess_pct"],
+            "max_receive_qty": None,
+            "balance_qty": round(max(0.0, ordered - accepted), 6),
             "tolerance_pct": tol,
         })
     conn.close()
@@ -1724,35 +1812,66 @@ def get_po_receive_balance(po_number: str) -> dict | None:
         "po_number": po_number,
         "status": po["status"],
         "lines": lines_out,
-        "grn_blocked": (po["status"] or "") in ("Closed", "Cancelled"),
+        "tolerance_pct": tol,
+        "grn_blocked": (po["status"] or "") == "Cancelled",
     }
 
 
+def _jwo_grey_issued(conn, jwo_id: int, jwo_number: str, output_material: str, input_material: str, line_count: int) -> float:
+    has_advance = any(c[1] == "advance_qty" for c in conn.execute("PRAGMA table_info(min_lines)"))
+    adv = "COALESCE(ml.advance_qty,0)" if has_advance else "0"
+    rows = conn.execute(
+        f"""SELECT COALESCE(ml.output_material,'') AS output_material,
+                   COALESCE(ml.material_code,'') AS material_code,
+                   COALESCE(ml.issue_qty,0) AS issue_qty,
+                   {adv} AS advance_qty
+            FROM min_lines ml
+            JOIN material_issue_notes m ON m.id = ml.min_id
+            WHERE m.status IN ('Confirmed','Issued')
+              AND (m.jwo_id=? OR m.jwo_reference=?)""",
+        (int(jwo_id), jwo_number),
+    ).fetchall()
+    got = 0.0
+    for iss in rows:
+        om = (iss["output_material"] or "").strip()
+        mc = (iss["material_code"] or "").strip()
+        qty = max(0.0, float(iss["issue_qty"] or 0) - float(iss["advance_qty"] or 0))
+        if om and om == output_material:
+            got += qty
+        elif not om and mc == input_material and line_count == 1:
+            got += qty
+    return got
+
+
 def get_jwo_receive_balance(jwo_number: str) -> dict | None:
-    from ..services.document_qty_control import max_allowed_receive, tolerance_pct
+    from ..services.receive_control import jwo_receive_picture
 
     conn = _connect()
     jwo = conn.execute("SELECT * FROM jwo_headers WHERE jwo_number=?", (jwo_number,)).fetchone()
     if not jwo:
         conn.close()
         return None
+    jwo_lines = conn.execute("SELECT * FROM jwo_lines WHERE jwo_id=?", (jwo["id"],)).fetchall()
     lines_out = []
-    for jl in conn.execute("SELECT * FROM jwo_lines WHERE jwo_id=?", (jwo["id"],)).fetchall():
+    for jl in jwo_lines:
         jl = dict(jl)
         code = jl["output_material"]
-        ordered = float(jl.get("output_qty") or 0)
+        expected = float(jl.get("expected_output_qty") or jl.get("output_qty") or 0)
         accepted = _grn_accepted_for_jwo_line(conn, jwo_number, code)
-        tol = tolerance_pct(jl.get("process_type", "SFG"), code)
-        cap = max_allowed_receive(ordered, tol)
+        issued = _jwo_grey_issued(
+            conn, int(jwo["id"]), jwo_number, code, jl.get("input_material") or "", len(jwo_lines)
+        )
+        picture = jwo_receive_picture(expected=expected, received=accepted, grey_issued=issued)
         lines_out.append({
             "material_code": code,
             "output_material": code,
-            "output_qty": ordered,
+            "output_qty": float(jl.get("output_qty") or 0),
             "input_material": jl.get("input_material"),
             "grn_accepted_qty": accepted,
-            "max_receive_qty": cap,
-            "balance_qty": round(max(0.0, cap - accepted), 6),
-            "tolerance_pct": tol,
+            "max_receive_qty": None,
+            "balance_qty": round(max(0.0, expected - accepted), 6),
+            "tolerance_pct": None,
+            **picture,
         })
     conn.close()
     return {
@@ -1779,8 +1898,12 @@ def create_grn(data: dict):
     conn = _connect()
     lines = data.get("lines", [])
     ref = (data.get("reference_number") or "").strip()
+    needs_approval = False
     if data.get("grn_type") == "PO Receipt" and ref:
-        _validate_po_grn(conn, ref, lines)
+        needs_approval = _validate_po_grn(conn, ref, lines)
+        if needs_approval and not str(data.get("excess_reason") or "").strip():
+            conn.close()
+            raise ValueError("Excess beyond the purchase tolerance needs a reason before this receipt can be saved.")
     elif data.get("grn_type") == "JWO Receipt" and ref:
         _validate_jwo_grn(conn, ref, lines)
     num = _next_num(conn, "grn_headers", "grn_number", "GRN")
@@ -1808,12 +1931,17 @@ def create_grn(data: dict):
             data.get("warehouse") or "",
             data.get("so_reference") or "",
             total,
-            "Draft",
+            "Pending Approval" if needs_approval else "Draft",
             data.get("remarks") or "",
             data.get("gin_id"),
         ),
     )
     grnid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    if needs_approval:
+        conn.execute(
+            "UPDATE grn_headers SET excess_reason=? WHERE id=?",
+            (str(data.get("excess_reason") or "").strip(), grnid),
+        )
     for ln in lines:
         amt = ln.get("amount", ln.get("accepted_qty", 0) * ln.get("rate", 0))
         conn.execute(
@@ -1835,22 +1963,23 @@ def create_grn(data: dict):
                 ln.get("rejection_reason", ""),
             ),
         )
-    if data.get("grn_type") == "PO Receipt" and ref:
-        _apply_po_grn_accepted(conn, ref, lines)
-        _maybe_close_po_after_grn(conn, ref)
-    elif data.get("grn_type") == "JWO Receipt" and ref:
-        _maybe_close_jwo_after_grn(conn, ref)
-    _post_grn_inventory_sync(conn, grnid, num, data)
-    grn_date = data.get("grn_date") or datetime.now().strftime("%Y-%m-%d")
-    _sync_item_master_stock(
-        lines,
-        grn_or_min_number=num,
-        entry_date=grn_date,
-        direction="IN",
-        qty_field="accepted_qty",
-        reason="GRN Receipt",
-    )
-    conn.execute("UPDATE grn_headers SET item_stock_posted=1 WHERE id=?", (grnid,))
+    if not needs_approval:
+        if data.get("grn_type") == "PO Receipt" and ref:
+            _apply_po_grn_accepted(conn, ref, lines)
+            _maybe_close_po_after_grn(conn, ref)
+        elif data.get("grn_type") == "JWO Receipt" and ref:
+            _maybe_close_jwo_after_grn(conn, ref)
+        _post_grn_inventory_sync(conn, grnid, num, data)
+        grn_date = data.get("grn_date") or datetime.now().strftime("%Y-%m-%d")
+        _sync_item_master_stock(
+            lines,
+            grn_or_min_number=num,
+            entry_date=grn_date,
+            direction="IN",
+            qty_field="accepted_qty",
+            reason="GRN Receipt",
+        )
+        conn.execute("UPDATE grn_headers SET item_stock_posted=1 WHERE id=?", (grnid,))
     conn.commit()
     conn.close()
     if data.get("return_id"):
@@ -1889,6 +2018,12 @@ def update_grn_status(grnid: int, status: str, qc_by: str = ""):
         conn.close()
         return
     prev_status = hdr["status"] or ""
+    if prev_status == "Pending Approval" and status in ("Verified", "Posted"):
+        conn.close()
+        raise ValueError("Approve the excess receipt before confirming it.")
+    if prev_status == "Approved" and status in ("Verified", "Posted"):
+        conn.close()
+        raise ValueError("Confirm the approved excess receipt before stock is updated.")
     lines = [dict(l) for l in conn.execute("SELECT * FROM grn_lines WHERE grn_id=?", (grnid,)).fetchall()]
     ref = (hdr["reference_number"] or "").strip()
     if status in ("Cancelled", "Rejected") and prev_status not in ("Cancelled", "Rejected"):
@@ -1925,6 +2060,66 @@ def update_grn_status(grnid: int, status: str, qc_by: str = ""):
         data = dict(hdr)
         data["lines"] = lines
         _post_grn_inventory_sync(conn, grnid, hdr["grn_number"], data)
+    conn.commit()
+    conn.close()
+
+
+def approve_excess_grn(grnid: int, approver: str) -> None:
+    """Approve a purchase receipt that is beyond the excess tolerance. Stock waits for confirmation."""
+    conn = _connect()
+    hdr = conn.execute("SELECT * FROM grn_headers WHERE id=?", (int(grnid),)).fetchone()
+    if not hdr:
+        conn.close()
+        raise ValueError("GRN not found")
+    if (hdr["status"] or "") != "Pending Approval":
+        conn.close()
+        raise ValueError("Only a receipt waiting for excess approval can be approved.")
+    if not str(hdr["excess_reason"] or "").strip():
+        conn.close()
+        raise ValueError("This excess receipt has no reason.")
+    conn.execute(
+        """UPDATE grn_headers
+           SET status='Approved', excess_approved_by=?, excess_approved_at=?
+           WHERE id=?""",
+        (approver or "", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), int(grnid)),
+    )
+    conn.commit()
+    conn.close()
+
+
+def confirm_excess_grn(grnid: int, qc_by: str = "") -> None:
+    """Confirm an approved excess receipt and post the actual quantity to stock."""
+    conn = _connect()
+    hdr = conn.execute("SELECT * FROM grn_headers WHERE id=?", (int(grnid),)).fetchone()
+    if not hdr:
+        conn.close()
+        raise ValueError("GRN not found")
+    if (hdr["status"] or "") != "Approved":
+        conn.close()
+        raise ValueError("Confirm the receipt only after the excess quantity is approved.")
+    lines = [dict(l) for l in conn.execute("SELECT * FROM grn_lines WHERE grn_id=?", (int(grnid),)).fetchall()]
+    ref = (hdr["reference_number"] or "").strip()
+    data = dict(hdr)
+    data["lines"] = lines
+    if hdr["grn_type"] == "PO Receipt" and ref and int(hdr["inventory_posted"] or 0) == 0:
+        _apply_po_grn_accepted(conn, ref, lines)
+        _maybe_close_po_after_grn(conn, ref)
+    if int(hdr["inventory_posted"] or 0) == 0:
+        _post_grn_inventory_sync(conn, int(grnid), hdr["grn_number"], data)
+    if int(hdr["item_stock_posted"] or 0) == 0:
+        _sync_item_master_stock(
+            lines,
+            grn_or_min_number=hdr["grn_number"],
+            entry_date=hdr["grn_date"] or datetime.now().strftime("%Y-%m-%d"),
+            direction="IN",
+            qty_field="accepted_qty",
+            reason="GRN Receipt",
+        )
+        conn.execute("UPDATE grn_headers SET item_stock_posted=1 WHERE id=?", (int(grnid),))
+    conn.execute(
+        "UPDATE grn_headers SET status='Verified', qc_checked_by=?, qc_date=? WHERE id=?",
+        (qc_by or "", datetime.now().strftime("%Y-%m-%d"), int(grnid)),
+    )
     conn.commit()
     conn.close()
 
