@@ -772,6 +772,10 @@ def test_completed_style_costing_finalize_flow():
         ),
     )
     save_sheet_df(
+        "karigar_master",
+        pd.DataFrame([{"Karigar_ID": "K001", "Name": "Ramesh", "Skill": "Stitching", "Daily_Rate_Rs": 480}]),
+    )
+    save_sheet_df(
         "production_log",
         pd.DataFrame(
             [
@@ -780,8 +784,13 @@ def test_completed_style_costing_finalize_flow():
                     "Style": "1008",
                     "Operation": "Stitching",
                     "Karigar_ID": "K001",
+                    "Karigar_Name": "Ramesh",
                     "Challan_No": "CH-1008",
+                    "H_09_10": 10,
+                    "Total_Pieces": 10,
+                    "Rate_Rs": 6.0,
                     "Piece_Value_Rs": 60.0,
+                    "Daily_Rate_Rs": 480,
                 }
             ]
         ),
@@ -790,6 +799,7 @@ def test_completed_style_costing_finalize_flow():
     rep = svc.completed_style_costing_report()
     assert rep["ok"] is True
     row = next(r for r in rep["rows"] if r["Style"] == "1008")
+    # 1 recorded hour × (480 / 8) = 60, not the piece value alone
     assert row["Internal_Stitching_Cost_Rs"] == 60.0
     assert row["Status"] == "Pending"
 
@@ -809,3 +819,138 @@ def test_completed_style_costing_finalize_flow():
     row3 = next(r for r in rep3["rows"] if r["Style"] == "1008")
     assert row3["Status"] == "Fully Costed"
     assert row3["Finalized_By"] == "qa"
+    assert row3["Internal_Stitching_Cost_Rs"] == 60.0
+
+    # Later hour rows must not change a finalized style cost.
+    pl = get_sheet_df("production_log")
+    extra = pl.iloc[0].to_dict()
+    extra["H_09_10"] = 10
+    extra["H_10_11"] = 12
+    extra["Total_Pieces"] = 22
+    extra["Piece_Value_Rs"] = 72.0
+    extra["Save_Time"] = "2026-06-02 11:00:00"
+    save_sheet_df("production_log", pd.concat([pl, pd.DataFrame([extra])], ignore_index=True))
+    rep4 = svc.completed_style_costing_report()
+    row4 = next(r for r in rep4["rows"] if r["Style"] == "1008")
+    assert row4["Internal_Stitching_Cost_Rs"] == 60.0
+    blocked = svc.save_production_entry(
+        date_str="2026-06-03",
+        karigar_id="K001",
+        karigar_name="Ramesh",
+        challan_no="CH-1008",
+        style="1008",
+        hour_entries=[{"hour_col": "H_09_10", "operation": "Stitching", "pieces": 8}],
+    )
+    assert blocked["ok"] is False
+
+
+def test_style_costing_actual_labour_uses_recorded_hours_not_piece_rate():
+    """Old rows with a high piece value must cost hours × hourly salary."""
+    save_sheet_df(
+        "karigar_master",
+        pd.DataFrame([{"Karigar_ID": "K001", "Name": "Ramesh", "Skill": "Stitching", "Daily_Rate_Rs": 480}]),
+    )
+    save_sheet_df(
+        "style_master",
+        pd.DataFrame([{"Style": "STYLE-H", "Operation": "Stitch", "Target": 80, "Rate_Rs": 10}]),
+    )
+    save_sheet_df(
+        "challan_master",
+        pd.DataFrame(
+            [
+                {
+                    "Challan_No": "CH-H",
+                    "Style": "STYLE-H",
+                    "Party": "P1",
+                    "Total_Qty": 50,
+                    "Received_Qty": 50,
+                    "Rate_Per_Pc": 20,
+                    "Deposit_Rs": 0,
+                    "Date": "2026-05-15",
+                }
+            ]
+        ),
+    )
+    save_sheet_df(
+        "production_log",
+        pd.DataFrame(
+            [
+                {
+                    "Date": "2026-05-15",
+                    "Style": "STYLE-H",
+                    "Operation": "Stitch",
+                    "Karigar_ID": "K001",
+                    "Karigar_Name": "Ramesh",
+                    "Challan_No": "CH-H",
+                    "H_09_10": 20,
+                    "H_10_11": 20,
+                    "Total_Pieces": 40,
+                    "Rate_Rs": 10,
+                    "Piece_Value_Rs": 400,
+                    "Daily_Rate_Rs": 480,
+                }
+            ]
+        ),
+    )
+    rep = svc.style_costing_report(month="All", style="STYLE-H", party="All")
+    row = next(r for r in rep["rows"] if r["Challan_No"] == "CH-H")
+    # 2 hours × 60 = 120. Piece value 400 must not be used as actual labour.
+    assert float(row["Actual_Labour_Rs"]) == 120.0
+    assert float(row["Target_Labour_Rs"]) == 500.0
+    assert float(row["PL_Rs"]) == 380.0
+
+
+def test_dashboard_styles_running_today_and_last_assignment():
+    save_sheet_df(
+        "karigar_master",
+        pd.DataFrame([{"Karigar_ID": "K001", "Name": "Ramesh", "Skill": "Stitching", "Daily_Rate_Rs": 480}]),
+    )
+    save_sheet_df(
+        "style_master",
+        pd.DataFrame([{"Style": "STYLE-T", "Operation": "Stitch", "Target": 80, "Rate_Rs": 5}]),
+    )
+    save_sheet_df(
+        "challan_master",
+        pd.DataFrame(
+            [
+                {
+                    "Challan_No": "CH-T",
+                    "Style": "STYLE-T",
+                    "Party": "Buyer",
+                    "Challan_Description": "Blue kurta",
+                    "Total_Qty": 40,
+                    "Received_Qty": 0,
+                    "Rate_Per_Pc": 20,
+                    "Date": "2026-05-15",
+                }
+            ]
+        ),
+    )
+    saved = svc.save_production_entry(
+        date_str="2026-05-15",
+        karigar_id="K001",
+        karigar_name="Ramesh",
+        challan_no="CH-T",
+        style="STYLE-T",
+        hour_entries=[
+            {"hour_col": "H_09_10", "operation": "Stitch", "pieces": 10},
+            {"hour_col": "H_10_11", "operation": "Stitch", "pieces": 10},
+        ],
+    )
+    assert saved["ok"] is True
+    dash = svc.dashboard_summary("2026-05-15")
+    running = dash["styles_running_today"]
+    assert len(running) == 1
+    assert running[0]["Style"] == "STYLE-T"
+    assert running[0]["Hours"] == 2
+    assert running[0]["Budget_Rs"] == 100.0
+    assert running[0]["Actual_Labour_Rs"] == 120.0
+    assert running[0]["Status"] == "Over budget"
+    assert dash["metrics"]["actual_labour_today"] == 120.0
+
+    last = svc.last_production_assignment("2026-05-15", "K001")
+    assert last["found"] is True
+    assert last["style"] == "STYLE-T"
+    assert last["challan_no"] == "CH-T"
+    assert last["party"] == "Buyer"
+    assert "STYLE-T" in last["challan_description"]

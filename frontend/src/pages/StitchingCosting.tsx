@@ -154,14 +154,25 @@ interface DashboardData {
     pieces_today: number
     avg_efficiency: number
     piece_value_today: number
+    actual_labour_today?: number
     total_challans: number
     pending_challans: number
   }
   karigar_status: { Karigar_ID: string; Name: string; Skill: string; Status: string }[]
   challan_register: { Challan_No: string; Style: string; Party: string; Pending: number; Status: string }[]
   today_production: Record<string, unknown>[]
+  styles_running_today?: {
+    Style: string
+    Challans: string
+    Pieces: number
+    Hours: number
+    Budget_Rs: number
+    Actual_Labour_Rs: number
+    Variance_Rs: number
+    Status: string
+  }[]
   daily_trend?: { date: string; pieces: number; piece_value: number; avg_efficiency: number }[]
-  by_style?: { style: string; pieces: number }[]
+  by_style?: { style_name: string; pieces: number }[]
 }
 
 function todayStr() {
@@ -396,9 +407,9 @@ function DashboardTab() {
       icon: '⚡',
     },
     {
-      label: 'Piece Value',
-      value: `₹${m.piece_value_today.toLocaleString()}`,
-      sub: "Today's labour value",
+      label: 'Actual Labour',
+      value: `₹${Number(m.actual_labour_today ?? 0).toLocaleString()}`,
+      sub: 'Hours on entries × hourly salary',
       accent: '#1A2B4B',
       icon: '💰',
     },
@@ -506,10 +517,13 @@ function DashboardTab() {
                   <XAxis type="number" tick={{ fontSize: 10 }} />
                   <YAxis
                     type="category"
-                    dataKey="style"
+                    dataKey="style_name"
                     tick={{ fontSize: 9 }}
                     width={80}
-                    tickFormatter={(v: string) => v.length > 12 ? v.slice(0, 12) + '…' : v}
+                    tickFormatter={(v: unknown) => {
+                      const s = String(v ?? '')
+                      return s.length > 12 ? `${s.slice(0, 12)}…` : s
+                    }}
                   />
                   <RechartsTooltip
                     contentStyle={{ fontSize: 11, borderRadius: 8, border: '1px solid #E2E8F0' }}
@@ -528,6 +542,49 @@ function DashboardTab() {
         </div>
       </div>
 
+      <Section title="Styles running today">
+        {(data.styles_running_today?.length ?? 0) === 0 ? (
+          <p className="text-sm text-gray-400 text-center py-6">No style has a production entry today yet</p>
+        ) : (
+          <div className="overflow-x-auto rounded-lg border border-[#E2E8F0]">
+            <table className="w-full text-xs">
+              <thead className="bg-[#1A2B4B] text-white">
+                <tr>
+                  {['Style', 'Challan', 'Pieces', 'Hours', 'Budget', 'Actual labour', 'Status'].map(h => (
+                    <th key={h} className="text-left px-3 py-2.5 font-semibold uppercase text-[10px] tracking-wide whitespace-nowrap">{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {(data.styles_running_today ?? []).map((r, i) => {
+                  const over = r.Status === 'Over budget'
+                  return (
+                    <tr key={r.Style} className={`border-b border-[#E2E8F0] ${i % 2 === 0 ? 'bg-white' : 'bg-[#F8FAFC]'}`}>
+                      <td className="px-3 py-2.5 font-mono font-semibold text-[#1A2B4B]">{r.Style}</td>
+                      <td className="px-3 py-2.5 text-gray-600">{r.Challans || '—'}</td>
+                      <td className="px-3 py-2.5 font-semibold">{r.Pieces.toLocaleString()}</td>
+                      <td className="px-3 py-2.5">{r.Hours}</td>
+                      <td className="px-3 py-2.5">₹{Number(r.Budget_Rs).toLocaleString(undefined, { maximumFractionDigits: 2 })}</td>
+                      <td className="px-3 py-2.5 font-semibold">₹{Number(r.Actual_Labour_Rs).toLocaleString(undefined, { maximumFractionDigits: 2 })}</td>
+                      <td className="px-3 py-2.5">
+                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                          over ? 'bg-red-100 text-red-800' : 'bg-green-100 text-green-800'
+                        }`}>
+                          {r.Status}
+                        </span>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <p className="text-[10px] text-gray-400 mt-2">
+          Budget is the style piece rate × pieces entered today. Actual labour is the hours noted on those entries × hourly salary.
+        </p>
+      </Section>
+
       {/* Recent Production Entries */}
       <Section title="Recent Production Entries">
         {(data.today_production?.length ?? 0) === 0 ? (
@@ -537,7 +594,7 @@ function DashboardTab() {
             <table className="w-full text-xs">
               <thead className="bg-[#1A2B4B] text-white">
                 <tr>
-                  {['Karigar Name', 'Style ID', 'Stage', 'Piece Count', 'Efficiency %', 'Piece Value', 'Status'].map(h => (
+                  {['Karigar Name', 'Style ID', 'Stage', 'Piece Count', 'Hours', 'Efficiency %', 'Actual labour', 'Status'].map(h => (
                     <th key={h} className="text-left px-3 py-2.5 font-semibold uppercase text-[10px] tracking-wide whitespace-nowrap">{h}</th>
                   ))}
                 </tr>
@@ -551,13 +608,14 @@ function DashboardTab() {
                       <td className="px-3 py-2.5 font-mono text-[#1A2B4B]">{String(r.Style ?? '')}</td>
                       <td className="px-3 py-2.5 text-gray-500">{String(r.Operation ?? '')}</td>
                       <td className="px-3 py-2.5 font-semibold">{String(r.Total_Pieces ?? '')}</td>
+                      <td className="px-3 py-2.5">{String(r.Hours_Worked ?? '—')}</td>
                       <td className="px-3 py-2.5">
                         <span className={`font-semibold ${eff >= 80 ? 'text-green-700' : eff >= 60 ? 'text-amber-700' : 'text-red-600'}`}>
                           {eff.toFixed(1)}%
                         </span>
                       </td>
                       <td className="px-3 py-2.5">
-                        {r.Piece_Value_Rs != null ? `₹${Number(r.Piece_Value_Rs).toLocaleString(undefined, { maximumFractionDigits: 2 })}` : '—'}
+                        {r.Actual_Labour_Rs != null ? `₹${Number(r.Actual_Labour_Rs).toLocaleString(undefined, { maximumFractionDigits: 2 })}` : '—'}
                       </td>
                       <td className="px-3 py-2.5">
                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
@@ -879,6 +937,7 @@ function ProductionTab({
   const [karigarId, setKarigarId] = useState(lockedKarigarId || '')
   const [style, setStyle] = useState('')
   const [challanNo, setChallanNo] = useState('')
+  const [assignmentHint, setAssignmentHint] = useState('')
   const [hourState, setHourState] = useState<Record<string, HourEntryState>>({})
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle')
   const [saveMessage, setSaveMessage] = useState('')
@@ -893,6 +952,58 @@ function ProductionTab({
   useEffect(() => {
     if (lockedKarigarId) setKarigarId(lockedKarigarId)
   }, [lockedKarigarId])
+
+  useEffect(() => {
+    if (lockedKarigarId || karigarId) return
+    try {
+      const raw = sessionStorage.getItem('stitching-daily-entry-last')
+      if (!raw) return
+      const saved = JSON.parse(raw) as { date?: string; karigarId?: string }
+      if (saved.date === entryDate && saved.karigarId) setKarigarId(saved.karigarId)
+    } catch {
+      /* ignore bad session memory */
+    }
+  }, [lockedKarigarId, karigarId, entryDate])
+
+  useEffect(() => {
+    if (!karigarId || !entryDate) {
+      setAssignmentHint('')
+      return
+    }
+    let cancelled = false
+    api
+      .get('/stitching/production-entry/last-assignment', {
+        params: { date: entryDate, karigar_id: karigarId },
+      })
+      .then(({ data }) => {
+        if (cancelled) return
+        if (!data?.found) {
+          setAssignmentHint('')
+          return
+        }
+        if (data.style) setStyle(String(data.style))
+        if (data.challan_no) setChallanNo(String(data.challan_no))
+        const party = data.party ? ` · ${data.party}` : ''
+        const desc = data.challan_description ? ` · ${data.challan_description}` : ''
+        setAssignmentHint(
+          `Filled from today's entry: ${data.style || '—'} / challan ${data.challan_no || '—'}${party}${desc}`,
+        )
+        try {
+          sessionStorage.setItem(
+            'stitching-daily-entry-last',
+            JSON.stringify({ date: entryDate, karigarId, style: data.style, challanNo: data.challan_no }),
+          )
+        } catch {
+          /* ignore quota */
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setAssignmentHint('')
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [karigarId, entryDate])
 
   useEffect(() => {
     skipAutoSaveRef.current = true
@@ -1403,6 +1514,7 @@ function ProductionTab({
           {karigars.find(k => String(k.Karigar_ID) === karigarId)?.Skill
             ? ` · ${karigars.find(k => String(k.Karigar_ID) === karigarId)?.Skill}`
             : ''}
+          {assignmentHint ? <span className="block mt-1 text-blue-800">{assignmentHint}</span> : null}
         </div>
       )}
 
@@ -2913,8 +3025,8 @@ function CompletedStyleCostingTab() {
   return (
     <div className="space-y-4">
       <p className="text-sm text-gray-600">
-        Completed challan styles (all pieces received). Actual overall cost = internal stitching labour only.
-        Outsider cost is the party rate paid to the vendor — shown for reference only, not added to expenses.
+        Completed challan styles (all pieces received). Actual overall cost = recorded hours × hourly salary.
+        After Finalize, that cost stays fixed. Outsider cost is the party rate paid to the vendor — shown for reference only, not added to expenses.
       </p>
       {(isLoading) && (
         <div className="text-sm text-[#2c5aa0]">Loading completed style costing…</div>
@@ -2955,7 +3067,7 @@ function CompletedStyleCostingTab() {
                     'Style',
                     'Challan No(s)',
                     'Vendor',
-                    'Internal stitching',
+                    'Internal stitching (hours × salary)',
                     'Outsider cost (info only)',
                     'Actual overall',
                     'Status',
@@ -3075,6 +3187,7 @@ function StyleCostingTab() {
       )}
       <p className="text-xs text-gray-500">
         P&amp;L uses <strong>received</strong> qty when set (e.g. 90 of 100 ordered). Party value (ordered) is shown for reference.
+        Actual labour is the hours noted on Daily Entry × hourly salary, compared with the style budget. Piece rate is the budget, not the actual cost.
       </p>
       <div className="flex flex-wrap gap-2">
         <input className="border rounded px-2 py-1 text-sm" placeholder="Month YYYY-MM or All" value={month} onChange={e => setMonth(e.target.value)} />
@@ -3139,7 +3252,7 @@ function StyleCostingTab() {
       <Section title="Style roll-up">
         <DataTable
           rows={data?.style_rollup ?? []}
-          cols={['Style', 'Challans', 'Qty_Ordered', 'Qty_Received', 'Qty', 'PL', 'Margin_%', 'Result']}
+          cols={['Style', 'Challans', 'Qty_Ordered', 'Qty_Received', 'Qty', 'Target_Labour', 'Actual_Labour', 'PL', 'Margin_%', 'Result']}
         />
       </Section>
       {detailChallan && <ChallanDetailModal challanNo={detailChallan} onClose={() => setDetailChallan('')} />}

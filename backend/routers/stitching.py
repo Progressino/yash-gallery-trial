@@ -257,6 +257,11 @@ async def import_sheet_file(key: str, file: UploadFile = File(...), mode: str = 
     return {"ok": True, "rows": len(df), "mode": mode}
 
 
+@router.get("/production-entry/last-assignment")
+def last_assignment(date: str, karigar_id: str):
+    return svc.last_production_assignment(date, karigar_id)
+
+
 @router.get("/production-entry/load")
 def load_entry(date: str, karigar_id: str, challan_no: str, style: str):
     return svc.load_production_entry(date, karigar_id, challan_no, style)

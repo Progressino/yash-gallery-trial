@@ -1307,13 +1307,68 @@ def dashboard_summary(planning_date: str | None = None) -> dict:
             })
 
     today_production = []
+    styles_running_today: list[dict] = []
+    actual_labour_today = 0.0
     if not tdpl.empty:
-        for _, r in tdpl.iterrows():
+        latest_today = _safe_latest_production_rows(tdpl)
+        rate_maps = {today: rate_map}
+        running: dict[str, dict[str, Any]] = {}
+        for _, r in latest_today.iterrows():
+            hours, labour = _hourly_labour_rs_for_row(r, rate_maps)
+            actual_labour_today += labour
+            pieces_row = int(safe_num(pd.Series([r.get("Total_Pieces", 0)])).iloc[0])
+            rate_rs = float(safe_num(pd.Series([r.get("Rate_Rs", 0)])).iloc[0])
+            budget_row = round(pieces_row * rate_rs, 2)
+            style_name = str(r.get("Style") or "").strip()
             today_production.append({
-                k: (float(r[k]) if k in ("Efficiency_%", "Piece_Value_Rs", "Rate_Rs") and pd.notna(r.get(k)) else r.get(k))
-                for k in ["Karigar_Name", "Challan_No", "Style", "Operation", "Total_Pieces", "Target", "Efficiency_%", "Piece_Value_Rs"]
-                if k in tdpl.columns
+                **{
+                    k: (float(r[k]) if k in ("Efficiency_%", "Piece_Value_Rs", "Rate_Rs") and pd.notna(r.get(k)) else r.get(k))
+                    for k in ["Karigar_Name", "Challan_No", "Style", "Operation", "Total_Pieces", "Target", "Efficiency_%", "Piece_Value_Rs"]
+                    if k in latest_today.columns
+                },
+                "Hours_Worked": hours,
+                "Actual_Labour_Rs": labour,
             })
+            if not style_name:
+                continue
+            bucket = running.setdefault(
+                style_name,
+                {
+                    "Style": style_name,
+                    "Challans": set(),
+                    "Pieces": 0,
+                    "Hours": 0,
+                    "Budget_Rs": 0.0,
+                    "Actual_Labour_Rs": 0.0,
+                },
+            )
+            challan_no = str(r.get("Challan_No") or "").strip()
+            if challan_no:
+                bucket["Challans"].add(challan_no)
+            bucket["Pieces"] += pieces_row
+            bucket["Hours"] += hours
+            bucket["Budget_Rs"] += budget_row
+            bucket["Actual_Labour_Rs"] += labour
+        for bucket in running.values():
+            budget = round(float(bucket["Budget_Rs"]), 2)
+            actual = round(float(bucket["Actual_Labour_Rs"]), 2)
+            if actual > budget:
+                status = "Over budget"
+            elif actual < budget:
+                status = "Under budget"
+            else:
+                status = "On budget"
+            styles_running_today.append({
+                "Style": bucket["Style"],
+                "Challans": ", ".join(sorted(bucket["Challans"])),
+                "Pieces": int(bucket["Pieces"]),
+                "Hours": int(bucket["Hours"]),
+                "Budget_Rs": budget,
+                "Actual_Labour_Rs": actual,
+                "Variance_Rs": round(budget - actual, 2),
+                "Status": status,
+            })
+        styles_running_today.sort(key=lambda r: (r["Status"] != "Over budget", str(r["Style"])))
 
     # --- Daily production trend: last 7 days ---
     daily_trend: list[dict] = []
@@ -1353,7 +1408,7 @@ def dashboard_summary(planning_date: str | None = None) -> dict:
         )
         style_grp = style_grp.sort_values("pieces", ascending=False).head(8)
         by_style = [
-            {"style": str(r["Style"]), "pieces": int(r["pieces"])}
+            {"style_name": str(r["Style"]), "pieces": int(r["pieces"])}
             for _, r in style_grp.iterrows()
         ]
 
@@ -1365,12 +1420,14 @@ def dashboard_summary(planning_date: str | None = None) -> dict:
             "pieces_today": pieces,
             "avg_efficiency": round(avg_eff, 1),
             "piece_value_today": round(pv, 2),
+            "actual_labour_today": round(actual_labour_today, 2),
             "total_challans": len(cm),
             "pending_challans": pend_c,
         },
         "karigar_status": karigar_status,
         "challan_register": challan_register,
         "today_production": today_production,
+        "styles_running_today": styles_running_today,
         "daily_trend": daily_trend,
         "by_style": by_style,
     }
@@ -1567,6 +1624,8 @@ def save_production_entry(
     """hour_entries: [{hour_col, operation, pieces, sticker_in, sticker_out, manual_pieces}, ...]"""
     with _PRODUCTION_LOG_LOCK:
         style = _resolve_canonical_style(style)
+        if _style_is_fully_costed(style):
+            return {"ok": False, "message": f"Style {style} is finalized and cannot be changed"}
         sm = get_sheet_df("style_master")
         style_ops = sm[sm["Style"].astype(str).str.strip().str.lower() == _style_session_key(style)] if not sm.empty else pd.DataFrame()
         op_info: dict[str, dict] = {}
@@ -1724,6 +1783,131 @@ def save_production_entry(
         }
 
 
+def _safe_latest_production_rows(pl: pd.DataFrame) -> pd.DataFrame:
+    needed = {"Date", "Karigar_ID", "Challan_No", "Style"}
+    if pl is None or pl.empty:
+        return pl
+    if not needed.issubset(set(pl.columns)):
+        return pl
+    return _production_log_latest_rows(pl)
+
+
+def _recorded_hours_on_row(row: pd.Series) -> int:
+    """Count production hour slots with pieces. Lunch is excluded. Attendance is not used."""
+    from .karigar_attendance import production_hour_cols_for_date
+
+    date_str = str(row.get("Date") or "")[:10]
+    try:
+        cols = production_hour_cols_for_date(date_str) if date_str else list(HOUR_COLS)
+    except Exception:
+        cols = list(HOUR_COLS)
+    hours = 0
+    for hcol in cols:
+        if hcol == "H_13_14" or hcol not in row.index:
+            continue
+        pcs = int(safe_num(pd.Series([row.get(hcol, 0)])).iloc[0])
+        if pcs > 0:
+            hours += 1
+    return hours
+
+
+def _row_daily_rate(row: pd.Series, rate_maps: dict[str, dict[str, float]]) -> float:
+    date_str = str(row.get("Date") or "")[:10]
+    kid = clean_key(str(row.get("Karigar_ID") or ""))
+    if date_str not in rate_maps:
+        rate_maps[date_str] = build_daily_rate_map(date_str or None)
+    daily = float(rate_maps[date_str].get(kid, 0.0) or 0.0)
+    if daily <= 0:
+        try:
+            daily = float(row.get("Daily_Rate_Rs") or 0)
+        except (TypeError, ValueError):
+            daily = 0.0
+    return max(daily, 0.0)
+
+
+def _hourly_labour_rs_for_row(
+    row: pd.Series,
+    rate_maps: dict[str, dict[str, float]] | None = None,
+) -> tuple[int, float]:
+    """Actual labour from hours noted on the production entry × hourly salary."""
+    from .karigar_attendance import hourly_rate_from_daily
+
+    hours = _recorded_hours_on_row(row)
+    if hours <= 0:
+        return 0, 0.0
+    maps = rate_maps if rate_maps is not None else {}
+    daily = _row_daily_rate(row, maps)
+    date_str = str(row.get("Date") or "")[:10]
+    hourly = hourly_rate_from_daily(daily, date_str or None)
+    return hours, round(hours * float(hourly), 2)
+
+
+def _actual_labour_by_key(pl: pd.DataFrame, key: str) -> dict[str, float]:
+    if pl is None or pl.empty or key not in pl.columns:
+        return {}
+    work = _safe_latest_production_rows(pl)
+    rate_maps: dict[str, dict[str, float]] = {}
+    totals: dict[str, float] = defaultdict(float)
+    for _, row in work.iterrows():
+        bucket = str(row.get(key) or "").strip()
+        if not bucket:
+            continue
+        _, labour = _hourly_labour_rs_for_row(row, rate_maps)
+        totals[bucket] += labour
+    return {k: round(v, 2) for k, v in totals.items()}
+
+
+def _style_is_fully_costed(style: str) -> bool:
+    key = str(style or "").strip()
+    if not key:
+        return False
+    fin = _finalize_rows_by_style().get(key, {})
+    return str(fin.get("Status") or "").strip() == "Fully Costed"
+
+
+def last_production_assignment(date_str: str, karigar_id: str) -> dict[str, Any]:
+    """Latest style/challan this karigar already worked on for the date."""
+    date_key = clean_key(date_str)
+    kid = clean_key(karigar_id)
+    empty = {
+        "found": False,
+        "date": date_str,
+        "karigar_id": karigar_id,
+        "style": "",
+        "challan_no": "",
+        "karigar_name": "",
+        "party": "",
+        "challan_description": "",
+    }
+    if not date_key or not kid:
+        return empty
+    pl = get_sheet_df("production_log")
+    if pl.empty or "Karigar_ID" not in pl.columns or "Date" not in pl.columns:
+        return empty
+    work = pl.copy()
+    work = work[
+        (work["Date"].apply(clean_key) == date_key)
+        & (work["Karigar_ID"].apply(clean_key) == kid)
+    ]
+    if work.empty:
+        return empty
+    if "Save_Time" in work.columns:
+        work = work.sort_values("Save_Time", ascending=False, na_position="last")
+    row = work.iloc[0]
+    challan_no = str(row.get("Challan_No") or "").strip()
+    snap = challan_snapshot(challan_no) if challan_no else {}
+    return {
+        "found": True,
+        "date": date_str,
+        "karigar_id": str(row.get("Karigar_ID") or karigar_id),
+        "karigar_name": str(row.get("Karigar_Name") or ""),
+        "style": str(row.get("Style") or "").strip(),
+        "challan_no": challan_no,
+        "party": str(snap.get("Party") or row.get("Challan_Party") or ""),
+        "challan_description": str(snap.get("Challan_Description") or row.get("Challan_Description") or ""),
+    }
+
+
 def style_costing_report(
     *,
     month: str = "All",
@@ -1765,16 +1949,10 @@ def style_costing_report(
     else:
         cm_sc["Target_Labour_Rate_Pc"] = 0
 
-    if not pl.empty and "Piece_Value_Rs" in pl.columns and "Challan_No" in pl.columns:
-        pl_sc = pl.copy()
-        pl_sc["Piece_Value_Rs"] = safe_num(pl_sc["Piece_Value_Rs"])
-        actual_exp = pl_sc.groupby("Challan_No")["Piece_Value_Rs"].sum().reset_index()
-        actual_exp.columns = ["Challan_No", "Actual_Labour_Rs"]
-        actual_exp["Challan_No"] = actual_exp["Challan_No"].astype(str)
-        cm_sc["Challan_No"] = cm_sc["Challan_No"].astype(str)
-        cm_sc = cm_sc.merge(actual_exp, on="Challan_No", how="left").fillna({"Actual_Labour_Rs": 0})
-    else:
-        cm_sc["Actual_Labour_Rs"] = 0
+    # Actual labour = recorded entry hours × hourly salary, including historical rows.
+    labour_map = _actual_labour_by_key(pl, "Challan_No")
+    cm_sc["Challan_No"] = cm_sc["Challan_No"].astype(str).str.strip()
+    cm_sc["Actual_Labour_Rs"] = cm_sc["Challan_No"].map(lambda c: float(labour_map.get(str(c).strip(), 0.0)))
 
     # Show costing on received qty when material is in; keep ordered totals for reference.
     cm_sc["Party_Value_Ordered_Rs"] = (cm_sc["Rate_Per_Pc"] * cm_sc["Total_Qty"]).round(2)
@@ -1849,20 +2027,26 @@ def style_costing_report(
 
 
 def _internal_stitching_cost_by_style() -> dict[str, float]:
-    """Sum in-house stitching labour (Piece_Value_Rs) per style from production log."""
+    """Sum in-house stitching labour from recorded hours × hourly salary."""
     pl = get_sheet_df("production_log")
-    if pl.empty or "Piece_Value_Rs" not in pl.columns or "Style" not in pl.columns:
+    if pl.empty or "Style" not in pl.columns:
         return {}
-    work = pl.copy()
-    work["Piece_Value_Rs"] = safe_num(work["Piece_Value_Rs"])
+    work = _safe_latest_production_rows(pl).copy()
     work["Style"] = work["Style"].astype(str).str.strip()
     if "Operation" in work.columns:
         op = work["Operation"].astype(str).str.lower()
         stitch = work[op.str.contains("stitch", na=False)]
         if not stitch.empty:
             work = stitch
-    out = work.groupby("Style")["Piece_Value_Rs"].sum().round(2)
-    return {str(k): float(v) for k, v in out.items()}
+    rate_maps: dict[str, dict[str, float]] = {}
+    totals: dict[str, float] = defaultdict(float)
+    for _, row in work.iterrows():
+        style = str(row.get("Style") or "").strip()
+        if not style:
+            continue
+        _, labour = _hourly_labour_rs_for_row(row, rate_maps)
+        totals[style] += labour
+    return {k: round(v, 2) for k, v in totals.items()}
 
 
 def _finalize_rows_by_style() -> dict[str, dict]:
@@ -1941,8 +2125,22 @@ def completed_style_costing_report() -> dict[str, Any]:
         style = str(sr.get("Style") or "").strip()
         if not style:
             continue
-        internal = float(stitch_costs.get(style, sr.get("Actual_Labour") or 0))
         fin = finalize_map.get(style, {})
+        status = str(fin.get("Status") or "Pending").strip() or "Pending"
+        live_internal = float(stitch_costs.get(style, sr.get("Actual_Labour") or 0))
+        snap_raw = fin.get("Internal_Stitching_Cost_Rs", "")
+        if status == "Fully Costed" and snap_raw not in (None, ""):
+            internal = float(safe_num(pd.Series([snap_raw])).iloc[0])
+        else:
+            internal = live_internal
+            if status == "Fully Costed":
+                _upsert_style_cost_finalize(
+                    style,
+                    {
+                        "Internal_Stitching_Cost_Rs": round(internal, 2),
+                        "Actual_Overall_Cost_Rs": round(internal, 2),
+                    },
+                )
         # Keep the existing manually-entered outsider subcontractor cost
         outsider = float(safe_num(pd.Series([fin.get("Outsider_Cost_Rs", 0)])).iloc[0])
         outsider_vendor = str(fin.get("Outsider_Vendor") or "").strip()
@@ -1950,7 +2148,6 @@ def completed_style_costing_report() -> dict[str, Any]:
         party_value_info = round(style_outsider_party_value.get(style, 0.0), 2)
         vendor_from_challan = style_vendor_map.get(style, "")
         challan_nos = ", ".join(style_challan_map.get(style, []))
-        status = str(fin.get("Status") or "Pending").strip() or "Pending"
         # Actual overall cost = internal stitching only (outsider not added — informational only)
         actual = round(internal, 2)
         rows.append(
@@ -2036,6 +2233,10 @@ def finalize_completed_style_cost(style: str, *, finalized_by: str = "") -> dict
             "Status": "Fully Costed",
             "Finalized_At": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"),
             "Finalized_By": str(finalized_by or "").strip(),
+            "Internal_Stitching_Cost_Rs": round(float(match.get("Internal_Stitching_Cost_Rs") or 0), 2),
+            "Actual_Overall_Cost_Rs": round(float(match.get("Actual_Overall_Cost_Rs") or 0), 2),
+            "Qty": float(match.get("Qty") or 0),
+            "Challans": int(match.get("Challans") or 0),
         },
     )
 
