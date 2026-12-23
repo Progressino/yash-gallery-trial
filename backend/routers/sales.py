@@ -8,7 +8,8 @@ from pydantic import BaseModel
 from typing import Optional, List
 from ..db.sales_db import (
     list_demands, create_demand, update_demand_status, get_demand_by_number,
-    list_orders, create_order, update_order, update_so_line, get_open_orders, delete_so_line
+    list_orders, create_order, update_order, update_so_line, get_open_orders, delete_so_line,
+    add_so_line, list_so_line_audit,
 )
 from ..services.sales_import import (
     demand_import_template_csv,
@@ -168,6 +169,48 @@ def patch_so_line(lid: int, body: SOLineUpdate):
     return {"ok": True}
 
 
+def _refresh_so_requirements(so_number: str) -> dict:
+    """Recalculate BOM / MRP for this Sales Order from the current lines."""
+    so_number = (so_number or "").strip()
+    if not so_number:
+        return {"ok": False}
+    try:
+        from ..db.production_db import get_last_mrp_result, save_mrp_result
+        from ..routers.production import calculate_mrp
+
+        last = get_last_mrp_result() or {}
+        sos = [str(s) for s in (last.get("so_numbers") or []) if str(s).strip()]
+        if so_number not in sos:
+            sos.append(so_number)
+        payload = calculate_mrp(sos)
+        save_mrp_result(sos, payload)
+        return {"ok": True, "so_numbers": sos, "warnings": payload.get("warnings") or []}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@router.post("/orders/{soid}/lines")
+def post_so_line(soid: int, body: SOLineIn, request: Request):
+    """Add a SKU / size line to an existing Sales Order."""
+    auth = getattr(request.state, "auth", None) or {}
+    from ..services.min_tolerance import may_approve
+
+    if not may_approve(str(auth.get("role", "") or "")):
+        raise HTTPException(403, "Only Manager / Admin can add a style to a Sales Order.")
+    try:
+        saved = add_so_line(soid, body.model_dump(), actor=str(auth.get("sub", "") or ""))
+    except ValueError as e:
+        msg = str(e)
+        raise HTTPException(404 if "not found" in msg else 400, msg)
+    saved["requirements"] = _refresh_so_requirements(saved["so_number"])
+    return saved
+
+
+@router.get("/orders/{soid}/line-history")
+def so_line_history(soid: int):
+    return list_so_line_audit(soid)
+
+
 @router.delete("/orders/lines/{lid}")
 def remove_so_line(lid: int, request: Request):
     """Remove a style from an SO — Manager / Admin only, blocked once production/allocation exists."""
@@ -177,10 +220,12 @@ def remove_so_line(lid: int, request: Request):
     if not may_approve(str(auth.get("role", "") or "")):
         raise HTTPException(403, "Only Manager / Admin can remove a style from a Sales Order.")
     try:
-        return delete_so_line(lid, actor=str(auth.get("sub", "") or ""))
+        saved = delete_so_line(lid, actor=str(auth.get("sub", "") or ""))
     except ValueError as e:
         msg = str(e)
         raise HTTPException(404 if "not found" in msg else 400, msg)
+    saved["requirements"] = _refresh_so_requirements(saved["so_number"])
+    return saved
 
 
 @router.get("/orders/import-template")

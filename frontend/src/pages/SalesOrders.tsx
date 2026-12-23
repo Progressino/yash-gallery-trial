@@ -220,6 +220,8 @@ export default function SalesOrders() {
   const [expandedDemand, setExpandedDemand] = useState<number | null>(null)
   const [expandedSO, setExpandedSO] = useState<number | null>(null)
   const [filterStatus, setFilterStatus] = useState('')
+  const [addLineFor, setAddLineFor] = useState<number | null>(null)
+  const [addLineForm, setAddLineForm] = useState({ sku: '', sku_name: '', qty: 0, rate: 0, unit: 'PCS' })
   const [editingLineId, setEditingLineId] = useState<number | null>(null)
   const [editLineForm, setEditLineForm] = useState({
     qty: 0, rate: 0, delivery_date: '', remarks: '', produced_qty: 0, dispatch_qty: 0, received_qty: 0,
@@ -310,8 +312,24 @@ export default function SalesOrders() {
   })
   const removeSOLineMut = useMutation({
     mutationFn: (id: number) => api.delete(`/sales/orders/lines/${id}`),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['sales-orders'] }); qc.invalidateQueries({ queryKey: ['sales-orders-all'] }) },
+    onSuccess: () => { qc.invalidateQueries({ queryKey: ['sales-orders'] }); qc.invalidateQueries({ queryKey: ['sales-orders-all'] }); qc.invalidateQueries({ queryKey: ['so-line-history'] }) },
     onError: (e: any) => window.alert(e?.response?.data?.detail || 'Could not remove this style from the SO.'),
+  })
+  const addSOLineMut = useMutation({
+    mutationFn: ({ soid, data }: { soid: number; data: object }) => api.post(`/sales/orders/${soid}/lines`, data),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['sales-orders'] })
+      qc.invalidateQueries({ queryKey: ['sales-orders-all'] })
+      qc.invalidateQueries({ queryKey: ['so-line-history'] })
+      setAddLineFor(null)
+      setAddLineForm({ sku: '', sku_name: '', qty: 0, rate: 0, unit: 'PCS' })
+    },
+    onError: (e: any) => window.alert(e?.response?.data?.detail || 'Could not add this style to the SO.'),
+  })
+  const { data: lineHistory = [] } = useQuery<{ sku: string; action: string; qty: number; actor: string; note: string; created_at: string }[]>({
+    queryKey: ['so-line-history', expandedSO],
+    queryFn: () => api.get(`/sales/orders/${expandedSO}/line-history`).then(r => r.data),
+    enabled: !!expandedSO,
   })
   const resetModuleMut = useMutation({
     mutationFn: (module: string) => resetErpModuleData(module),
@@ -1285,16 +1303,50 @@ export default function SalesOrders() {
                         ))}
                       </tbody>
                     </table>
+                    {mayAccessErpAdmin(authUser) && !['Closed', 'Cancelled', 'Dispatched'].includes(o.status) && (
+                      <div className="mt-3 border-t border-gray-50 pt-2">
+                        {addLineFor === o.id ? (
+                          <div className="flex flex-wrap items-end gap-2">
+                            <div className="min-w-[180px]">
+                              <label className="text-xs text-gray-500">SKU / size</label>
+                              <SkuPicker value={addLineForm.sku} onChange={(sku, skuName, uom) => setAddLineForm(f => ({ ...f, sku, sku_name: skuName, unit: uom || 'PCS' }))} />
+                            </div>
+                            <label className="text-xs text-gray-500">Qty
+                              <input type="number" value={addLineForm.qty || ''} onChange={e => setAddLineForm(f => ({ ...f, qty: +e.target.value }))} className="block w-20 border rounded px-2 py-1 text-xs" />
+                            </label>
+                            <label className="text-xs text-gray-500">Rate
+                              <input type="number" value={addLineForm.rate || ''} onChange={e => setAddLineForm(f => ({ ...f, rate: +e.target.value }))} className="block w-20 border rounded px-2 py-1 text-xs" />
+                            </label>
+                            <button type="button" disabled={!addLineForm.sku || addLineForm.qty <= 0 || addSOLineMut.isPending}
+                              onClick={() => addSOLineMut.mutate({ soid: o.id, data: addLineForm })}
+                              className="text-xs px-2 py-1 rounded bg-[#002B5B] text-white">Add line</button>
+                            <button type="button" onClick={() => setAddLineFor(null)} className="text-xs text-gray-500">Cancel</button>
+                          </div>
+                        ) : (
+                          <button type="button" onClick={() => { setAddLineFor(o.id); setAddLineForm({ sku: '', sku_name: '', qty: 0, rate: 0, unit: 'PCS' }) }}
+                            className="text-xs text-blue-600 hover:underline">+ Add SKU / size line</button>
+                        )}
+                        <p className="text-[11px] text-gray-400 mt-1">Add the size lines first, then remove a Free Size line if nothing has been produced, issued or dispatched against it. Order quantity, BOM and MRP are recalculated from the revised lines.</p>
+                      </div>
+                    )}
+                    {lineHistory.length > 0 && (
+                      <div className="mt-2 text-[11px] text-gray-500 space-y-0.5">
+                        <p className="font-medium text-gray-600">Line revision history</p>
+                        {lineHistory.map((h, i) => (
+                          <p key={`${h.created_at}-${i}`}>{h.created_at} · {h.actor || '—'} · {h.note || `${h.action} ${h.sku}`}</p>
+                        ))}
+                      </div>
+                    )}
                     {/* SO value summary */}
                     {o.lines.length > 0 && (() => {
                       const totalValue = o.lines.reduce((s, l) => s + l.qty * (l.rate || 0), 0)
                       const totalQty = o.lines.reduce((s, l) => s + l.qty, 0)
-                      return totalValue > 0 ? (
+                      return (
                         <div className="mt-2 flex gap-4 text-xs text-gray-500">
                           <span>Total Qty: <strong>{totalQty.toLocaleString()}</strong></span>
-                          <span>Order Value: <strong className="text-gray-700">₹{totalValue.toLocaleString()}</strong></span>
+                          {totalValue > 0 && <span>Order Value: <strong className="text-gray-700">₹{totalValue.toLocaleString()}</strong></span>}
                         </div>
-                      ) : null
+                      )
                     })()}
                   </div>
                 )}

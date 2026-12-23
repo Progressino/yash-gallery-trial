@@ -1349,6 +1349,129 @@ def update_jwo_status(jwoid: int, status: str):
                 release_mrp_jo_commitment(so_ref, ln.get("output_material") or "", float(ln.get("output_qty") or 0))
         refresh_pr_conversion(prev["pr_reference"] or "")
 
+
+def _ensure_jwo_cancel_audit(conn) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS jwo_cancel_audit (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            jwo_id INTEGER,
+            jwo_number TEXT DEFAULT '',
+            reason TEXT DEFAULT '',
+            actor TEXT DEFAULT '',
+            material_returned INTEGER DEFAULT 0,
+            receipts_reversed INTEGER DEFAULT 0,
+            detail TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now'))
+        )"""
+    )
+
+
+def cancel_duplicate_jwo(
+    jwoid: int,
+    *,
+    reason: str,
+    actor: str = "",
+    material_returned: bool = False,
+    reverse_receipts: bool = False,
+) -> dict:
+    """Cancel a duplicate Job Order and reverse its MIN / GRN without touching other orders."""
+    reason = (reason or "").strip()
+    if not reason:
+        raise ValueError("A cancellation reason is required")
+    conn = _connect()
+    try:
+        _ensure_jwo_cancel_audit(conn)
+        jwo = conn.execute("SELECT * FROM jwo_headers WHERE id=?", (int(jwoid),)).fetchone()
+        if not jwo:
+            raise ValueError("Job Order not found")
+        if (jwo["status"] or "") == "Cancelled":
+            raise ValueError("This Job Order is already cancelled")
+        mins = [dict(r) for r in conn.execute(
+            """SELECT * FROM material_issue_notes
+               WHERE jwo_id=? OR jwo_reference=?""",
+            (int(jwoid), jwo["jwo_number"]),
+        ).fetchall()]
+        grns = [dict(r) for r in conn.execute(
+            """SELECT * FROM grn_headers
+               WHERE grn_type='JWO Receipt' AND reference_number=?
+                 AND IFNULL(status,'') NOT IN ('Cancelled','Rejected')""",
+            (jwo["jwo_number"],),
+        ).fetchall()]
+        conn.commit()
+    finally:
+        conn.close()
+
+    confirmed_mins = [m for m in mins if (m.get("status") or "") in ("Confirmed", "Issued")]
+    if confirmed_mins and not material_returned:
+        raise ValueError(
+            "A Material Issue is confirmed on this Job Order. "
+            "Confirm that the grey fabric was not issued, or that it has been returned, before stock is restored."
+        )
+    if grns and not reverse_receipts:
+        names = ", ".join(g.get("grn_number") or str(g["id"]) for g in grns[:5])
+        raise ValueError(
+            f"Receipt {names} is already posted against this Job Order. "
+            "Confirm reversal of those receipts before cancelling."
+        )
+
+    reversed_grns = []
+    if reverse_receipts:
+        for grn in grns:
+            update_grn_status(int(grn["id"]), "Cancelled")
+            reversed_grns.append(grn.get("grn_number") or str(grn["id"]))
+
+    reversed_mins = []
+    for note in mins:
+        status = note.get("status") or ""
+        if status == "Cancelled":
+            continue
+        update_min_status(int(note["id"]), "Cancelled")
+        reversed_mins.append(note.get("min_number") or str(note["id"]))
+
+    update_jwo_status(int(jwoid), "Cancelled")
+
+    detail = {
+        "reversed_mins": reversed_mins,
+        "reversed_grns": reversed_grns,
+        "material_returned": bool(material_returned),
+        "receipts_reversed": bool(reverse_receipts),
+    }
+    conn = _connect()
+    try:
+        _ensure_jwo_cancel_audit(conn)
+        conn.execute(
+            """INSERT INTO jwo_cancel_audit(
+                jwo_id, jwo_number, reason, actor, material_returned, receipts_reversed, detail)
+               VALUES(?,?,?,?,?,?,?)""",
+            (
+                int(jwoid), jwo["jwo_number"], reason, actor or "",
+                1 if material_returned else 0, 1 if reverse_receipts else 0,
+                __import__("json").dumps(detail),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "ok": True,
+        "jwo_number": jwo["jwo_number"],
+        "status": "Cancelled",
+        "reason": reason,
+        **detail,
+    }
+
+
+def list_jwo_cancel_audit(jwoid: int) -> list[dict]:
+    conn = _connect()
+    try:
+        _ensure_jwo_cancel_audit(conn)
+        rows = conn.execute(
+            "SELECT * FROM jwo_cancel_audit WHERE jwo_id=? ORDER BY id", (int(jwoid),)
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
 def update_jwo(jwoid: int, data: dict):
     try:
         from ..db.document_audit_db import assert_doc_editable

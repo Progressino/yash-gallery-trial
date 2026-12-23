@@ -8,6 +8,7 @@ from ..db.purchase_db import (
     list_prs, create_pr, approve_pr, reject_pr, update_pr_status, create_pos_from_pr, mark_pr_lines_ordered,
     list_pos, create_po, update_po_status, update_po,
     list_jwos, create_jwo, update_jwo_status, update_jwo, get_po_by_number, get_jwo_by_number,
+    cancel_duplicate_jwo, list_jwo_cancel_audit,
     list_grns, create_grn, update_grn_status, get_po_receive_balance, get_jwo_receive_balance,
     approve_excess_grn, confirm_excess_grn,
     list_mins, create_min, update_min_status, get_min_by_number,
@@ -343,6 +344,36 @@ def patch_jwo_status(jwoid: int, body: StatusUpdate):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {"ok": True}
+
+
+class JwoCancelIn(BaseModel):
+    reason: str
+    material_returned: bool = False
+    reverse_receipts: bool = False
+
+
+@router.post("/jwo/{jwoid}/cancel-duplicate")
+def post_cancel_duplicate_jwo(jwoid: int, body: JwoCancelIn, request: Request):
+    """Cancel a duplicate Job Order and reverse confirmed issues when authorized."""
+    from ..services.min_tolerance import may_approve
+
+    if not may_approve(str(_auth(request).get("role", "") or "")):
+        raise HTTPException(403, "Only Manager / Admin can cancel a duplicate Job Order and restore stock.")
+    try:
+        return cancel_duplicate_jwo(
+            jwoid,
+            reason=body.reason,
+            actor=_actor(request),
+            material_returned=body.material_returned,
+            reverse_receipts=body.reverse_receipts,
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@router.get("/jwo/{jwoid}/cancel-history")
+def get_jwo_cancel_history(jwoid: int):
+    return list_jwo_cancel_audit(jwoid)
 
 # ── NEW: Update JWO (header + lines) — mirrors PATCH /po/{poid} ──────────────
 @router.patch("/jwo/{jwoid}")

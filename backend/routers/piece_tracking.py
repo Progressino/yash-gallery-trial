@@ -31,6 +31,12 @@ class RemoveIn(BaseModel):
     reason: str
 
 
+class ReturnIn(BaseModel):
+    session_id: int
+    user_name: str
+    reason: str
+
+
 class SplitIn(BaseModel):
     sku: str
     size: str = ""
@@ -109,6 +115,11 @@ def remove(body: RemoveIn):
     return _run(lambda: svc.remove_scan(body.session_id, body.piece_code, user=body.user_name, reason=body.reason))
 
 
+@router.post("/session/return")
+def return_doc(body: ReturnIn):
+    return _run(lambda: svc.return_for_correction(body.session_id, user=body.user_name, reason=body.reason))
+
+
 @router.post("/session/submit")
 def submit(body: SessionUserIn):
     return _run(lambda: svc.submit_session(body.session_id, user=body.user_name))
@@ -127,6 +138,16 @@ def confirm(body: SessionUserIn):
 @router.get("/allot/pending")
 def allot_pending(session_id: int = 0):
     return _run(lambda: svc.unallotted_summary(session_id or None))
+
+
+@router.get("/allot/board")
+def allot_board():
+    return _run(svc.allotment_board)
+
+
+@router.get("/inventory")
+def inventory():
+    return _run(svc.fg_inventory)
 
 
 @router.get("/allot/suggest")

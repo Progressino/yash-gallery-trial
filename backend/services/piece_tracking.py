@@ -8,9 +8,13 @@ from __future__ import annotations
 
 import json
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from ..db import item_db, production_db, sales_db
 from .document_barcode import code128_svg_data_url, qr_svg_data_url
+from .print_brand import brand_header_html
+
+_IST = ZoneInfo("Asia/Kolkata")
 
 WAREHOUSES = ("VDN", "Tatiawas")
 _SIZES = {
@@ -20,11 +24,20 @@ _SIZES = {
 
 
 def _now() -> str:
-    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now(_IST).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _today() -> str:
-    return date.today().isoformat()
+    return datetime.now(_IST).date().isoformat()
+
+
+def _ist_label(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return "—"
+    if text.upper().endswith("IST"):
+        return text
+    return f"{text} IST"
 
 
 def _size_of(sku: str) -> str:
@@ -148,6 +161,20 @@ def ensure_tables() -> None:
                 updated_at TEXT DEFAULT (datetime('now')),
                 PRIMARY KEY (warehouse, sku)
             );
+            CREATE INDEX IF NOT EXISTS ix_finishing_sessions_status
+                ON finishing_sessions(status, id);
+            CREATE INDEX IF NOT EXISTS ix_finishing_sessions_open
+                ON finishing_sessions(scanned_by, status);
+            CREATE INDEX IF NOT EXISTS ix_finishing_scan_session
+                ON finishing_scan_lines(session_id, voided);
+            CREATE INDEX IF NOT EXISTS ix_finishing_scan_line
+                ON finishing_scan_lines(finishing_line_id, voided, posted);
+            CREATE INDEX IF NOT EXISTS ix_piece_barcodes_status
+                ON piece_barcodes(status, sku);
+            CREATE INDEX IF NOT EXISTS ix_fg_allot_pieces_doc
+                ON fg_allot_pieces(doc_no, received);
+            CREATE INDEX IF NOT EXISTS ix_fg_warehouse_docs_status
+                ON fg_warehouse_docs(status, warehouse);
             """
         )
         conn.commit()
@@ -276,17 +303,25 @@ def _finishing_target(conn, so_number: str, sku: str) -> dict | None:
     return best[1] if best else None
 
 
-def _session_view(conn, session_id: int) -> dict:
-    sess = dict(conn.execute("SELECT * FROM finishing_sessions WHERE id=?", (session_id,)).fetchone())
-    lines = [dict(r) for r in conn.execute(
-        """SELECT * FROM finishing_scan_lines WHERE session_id=? AND voided=0 ORDER BY id""",
-        (session_id,),
-    ).fetchall()]
+def _finishing_lookup(conn, line_ids: list[int]) -> dict[int, dict]:
+    ids = [int(i) for i in line_ids if i]
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"""SELECT l.id, j.jo_number, COALESCE(l.planned_qty,0) planned, COALESCE(l.received_qty,0) received
+            FROM jo_lines l JOIN job_orders j ON j.id=l.jo_id WHERE l.id IN ({marks})""",
+        ids,
+    ).fetchall()
+    return {int(r["id"]): dict(r) for r in rows}
+
+
+def _groups_from_rows(conn, rows: list[dict]) -> list[dict]:
     groups: dict[tuple, dict] = {}
-    for ln in lines:
-        key = (ln["jo_number"], ln["sku"])
+    for ln in rows:
+        key = (ln.get("session_id"), ln["jo_number"], ln["sku"])
         g = groups.setdefault(key, {
-            "jo_number": ln["finishing_jo_id"] and "",
+            "session_id": ln.get("session_id"),
             "source_jo": ln["jo_number"],
             "so_number": ln["so_number"],
             "sku": ln["sku"],
@@ -295,31 +330,50 @@ def _session_view(conn, session_id: int) -> dict:
             "finishing_jo_id": ln["finishing_jo_id"],
             "finishing_line_id": ln["finishing_line_id"],
         })
-        g["scanned"] += 1
-    out_groups = []
+        g["scanned"] += int(ln.get("scanned") or 1)
+    lookup = _finishing_lookup(conn, [g["finishing_line_id"] for g in groups.values()])
+    out = []
     for g in groups.values():
-        planned = received = 0
-        fin_no = ""
-        if g["finishing_line_id"]:
-            row = conn.execute(
-                """SELECT j.jo_number, COALESCE(l.planned_qty,0) planned, COALESCE(l.received_qty,0) received
-                   FROM jo_lines l JOIN job_orders j ON j.id=l.jo_id WHERE l.id=?""",
-                (g["finishing_line_id"],),
-            ).fetchone()
-            if row:
-                fin_no = row["jo_number"]
-                planned = int(row["planned"])
-                received = int(row["received"])
-        g["finishing_jo"] = fin_no
+        info = lookup.get(int(g["finishing_line_id"] or 0)) or {}
+        planned = int(info.get("planned") or 0)
+        received = int(info.get("received") or 0)
+        g["finishing_jo"] = info.get("jo_number") or ""
         g["job_qty"] = planned
         g["previously_received"] = received
         g["pending"] = max(0, planned - received - g["scanned"])
-        out_groups.append(g)
+        out.append(g)
+    return out
+
+
+def _session_groups(conn, session_id: int) -> list[dict]:
+    rows = [dict(r) for r in conn.execute(
+        """SELECT session_id, jo_number, so_number, sku, size, finishing_jo_id, finishing_line_id,
+                  COUNT(*) AS scanned
+           FROM finishing_scan_lines
+           WHERE session_id=? AND voided=0
+           GROUP BY session_id, jo_number, so_number, sku, size, finishing_jo_id, finishing_line_id
+           ORDER BY sku""",
+        (session_id,),
+    ).fetchall()]
+    return _groups_from_rows(conn, rows)
+
+
+def _session_view(conn, session_id: int, *, include_lines: bool = True) -> dict:
+    sess = dict(conn.execute("SELECT * FROM finishing_sessions WHERE id=?", (session_id,)).fetchone())
+    groups = _session_groups(conn, session_id)
+    scanned_qty = sum(int(g["scanned"]) for g in groups)
+    lines = []
+    if include_lines:
+        lines = [dict(r) for r in conn.execute(
+            """SELECT piece_code, sku, size, jo_number, so_number, scanned_by, scanned_at
+               FROM finishing_scan_lines WHERE session_id=? AND voided=0 ORDER BY id""",
+            (session_id,),
+        ).fetchall()]
     events = [dict(r) for r in conn.execute(
         "SELECT action, piece_code, user_name, detail, created_at FROM finishing_events WHERE session_id=? ORDER BY id",
         (session_id,),
     ).fetchall()]
-    return {**sess, "lines": lines, "groups": out_groups, "events": events, "scanned_qty": len(lines)}
+    return {**sess, "lines": lines, "groups": groups, "events": events, "scanned_qty": scanned_qty}
 
 
 def _open_session(conn, user: str) -> dict:
@@ -383,7 +437,14 @@ def scan_piece(code: str, *, user: str) -> dict:
         )
         _event(conn, int(sess["id"]), "scanned", who, piece["piece_code"], f"Matched {target['jo_number']}")
         conn.commit()
-        return _session_view(conn, int(sess["id"]))
+        view = _session_view(conn, int(sess["id"]), include_lines=False)
+        view["last_piece"] = {
+            "piece_code": piece["piece_code"],
+            "sku": piece["sku"],
+            "size": piece["size"],
+            "jo_number": piece["jo_number"],
+        }
+        return view
     finally:
         conn.close()
 
@@ -412,18 +473,44 @@ def list_sessions(status: str = "") -> list[dict]:
     conn = production_db._connect()
     try:
         if status:
-            rows = conn.execute(
+            rows = [dict(r) for r in conn.execute(
                 "SELECT * FROM finishing_sessions WHERE status=? ORDER BY id DESC", (status,)
-            ).fetchall()
+            ).fetchall()]
         else:
-            rows = conn.execute("SELECT * FROM finishing_sessions ORDER BY id DESC LIMIT 50").fetchall()
+            rows = [dict(r) for r in conn.execute(
+                "SELECT * FROM finishing_sessions ORDER BY id DESC LIMIT 50"
+            ).fetchall()]
+        ids = [int(r["id"]) for r in rows]
+        grouped: dict[int, list] = {i: [] for i in ids}
+        if ids:
+            marks = ",".join("?" * len(ids))
+            scan_rows = [dict(r) for r in conn.execute(
+                f"""SELECT session_id, jo_number, so_number, sku, size, finishing_jo_id, finishing_line_id,
+                           COUNT(*) AS scanned
+                    FROM finishing_scan_lines
+                    WHERE voided=0 AND session_id IN ({marks})
+                    GROUP BY session_id, jo_number, so_number, sku, size, finishing_jo_id, finishing_line_id""",
+                ids,
+            ).fetchall()]
+            for g in _groups_from_rows(conn, scan_rows):
+                grouped.setdefault(int(g["session_id"]), []).append(g)
         out = []
-        for r in rows:
-            view = _session_view(conn, int(r["id"]))
-            out.append({k: view[k] for k in (
-                "id", "session_no", "status", "scanned_by", "verified_by", "confirmed_by",
-                "created_at", "submitted_at", "verified_at", "confirmed_at", "scanned_qty", "groups",
-            )})
+        for sess in rows:
+            groups = grouped.get(int(sess["id"]), [])
+            out.append({
+                "id": sess["id"],
+                "session_no": sess["session_no"],
+                "status": sess["status"],
+                "scanned_by": sess["scanned_by"],
+                "verified_by": sess["verified_by"],
+                "confirmed_by": sess["confirmed_by"],
+                "created_at": sess["created_at"],
+                "submitted_at": sess["submitted_at"],
+                "verified_at": sess["verified_at"],
+                "confirmed_at": sess["confirmed_at"],
+                "scanned_qty": sum(int(g["scanned"]) for g in groups),
+                "groups": groups,
+            })
         return out
     finally:
         conn.close()
@@ -453,8 +540,8 @@ def remove_scan(session_id: int, piece_code: str, *, user: str, reason: str = ""
         sess = conn.execute("SELECT * FROM finishing_sessions WHERE id=?", (int(session_id),)).fetchone()
         if not sess:
             raise ValueError("Receiving document not found")
-        if sess["status"] not in ("Open", "Pending Verification", "Verified"):
-            raise ValueError("This document is already confirmed and cannot be changed")
+        if sess["status"] != "Open":
+            raise ValueError("Pieces can be added or removed only before verification. Return the document for correction first.")
         code = _norm_code(piece_code)
         line = conn.execute(
             """SELECT * FROM finishing_scan_lines
@@ -465,6 +552,44 @@ def remove_scan(session_id: int, piece_code: str, *, user: str, reason: str = ""
             raise ValueError(f"{code} is not on this document")
         conn.execute("UPDATE finishing_scan_lines SET voided=1 WHERE id=?", (line["id"],))
         _event(conn, int(session_id), "removed", who, code, reason.strip())
+        conn.commit()
+        return _session_view(conn, int(session_id))
+    finally:
+        conn.close()
+
+
+def return_for_correction(session_id: int, *, user: str, reason: str = "") -> dict:
+    """Send a document back to the counting operator. Original scans stay in the history."""
+    ensure_tables()
+    who = (user or "").strip()
+    if not who:
+        raise ValueError("User name is required")
+    if not (reason or "").strip():
+        raise ValueError("A reason is required to return the document for correction")
+    conn = production_db._connect()
+    try:
+        sess = conn.execute("SELECT * FROM finishing_sessions WHERE id=?", (int(session_id),)).fetchone()
+        if not sess:
+            raise ValueError("Receiving document not found")
+        if sess["status"] not in ("Pending Verification", "Verified"):
+            raise ValueError("Only a document waiting for verification or confirmation can be returned")
+        other = conn.execute(
+            """SELECT session_no FROM finishing_sessions
+               WHERE status='Open' AND lower(scanned_by)=lower(?) AND id<>? LIMIT 1""",
+            (sess["scanned_by"], int(session_id)),
+        ).fetchone()
+        if other:
+            raise ValueError(
+                f"{sess['scanned_by']} already has open document {other['session_no']}. "
+                "Submit or finish that count before returning this one."
+            )
+        conn.execute(
+            """UPDATE finishing_sessions
+               SET status='Open', verified_by='', verified_at=''
+               WHERE id=?""",
+            (int(session_id),),
+        )
+        _event(conn, int(session_id), "returned", who, detail=reason.strip())
         conn.commit()
         return _session_view(conn, int(session_id))
     finally:
@@ -682,6 +807,88 @@ def unallotted_summary(session_id: int | None = None) -> list[dict]:
         conn.close()
 
 
+def allotment_board() -> dict:
+    """Waiting pieces plus warehouse-wise allotted and remaining totals."""
+    ensure_tables()
+    rows = unallotted_summary()
+    conn = production_db._connect()
+    try:
+        allotted_rows = [dict(r) for r in conn.execute(
+            """SELECT l.session_id, p.warehouse, COUNT(*) qty
+               FROM fg_allot_pieces p
+               JOIN fg_allotments a ON a.id=p.allot_id
+               JOIN finishing_scan_lines l ON l.piece_id=p.piece_id AND l.voided=0
+               GROUP BY l.session_id, p.warehouse"""
+        ).fetchall()]
+    finally:
+        conn.close()
+    sessions: dict[int, dict] = {}
+    for r in rows:
+        sid = int(r["session_id"])
+        sess = sessions.setdefault(sid, {
+            "session_id": sid,
+            "session_no": r["session_no"],
+            "remaining": 0,
+            "allotted": {w: 0 for w in WAREHOUSES},
+            "lines": [],
+        })
+        sess["remaining"] += int(r["qty"])
+        sess["lines"].append(r)
+    for r in allotted_rows:
+        sid = int(r["session_id"])
+        sess = sessions.setdefault(sid, {
+            "session_id": sid,
+            "session_no": "",
+            "remaining": 0,
+            "allotted": {w: 0 for w in WAREHOUSES},
+            "lines": [],
+        })
+        wh = r["warehouse"] if r["warehouse"] in WAREHOUSES else "VDN"
+        sess["allotted"][wh] = sess["allotted"].get(wh, 0) + int(r["qty"])
+    waiting = [s for s in sessions.values() if s["remaining"] > 0]
+    totals = {
+        "remaining": sum(s["remaining"] for s in waiting),
+        "allotted": {w: sum(s["allotted"].get(w, 0) for s in sessions.values()) for w in WAREHOUSES},
+    }
+    return {"sessions": waiting, "rows": rows, "totals": totals}
+
+
+def fg_inventory() -> dict:
+    """SKU and size-wise finished goods after warehouse confirmation."""
+    ensure_tables()
+    conn = production_db._connect()
+    try:
+        rows = [dict(r) for r in conn.execute(
+            """SELECT p.warehouse, p.sku, COALESCE(p.size,'') AS size, COUNT(*) AS qty
+               FROM fg_allot_pieces p
+               JOIN piece_barcodes b ON b.id=p.piece_id
+               WHERE p.received=1 AND b.status='Warehouse Received'
+               GROUP BY p.warehouse, p.sku, p.size
+               ORDER BY p.sku, p.size, p.warehouse"""
+        ).fetchall()]
+    finally:
+        conn.close()
+    by_wh = {w: [] for w in WAREHOUSES}
+    combined: dict[tuple, dict] = {}
+    for r in rows:
+        wh = r["warehouse"] if r["warehouse"] in WAREHOUSES else "VDN"
+        item = {"sku": r["sku"], "size": r["size"] or _size_of(r["sku"]), "qty": int(r["qty"])}
+        by_wh[wh].append(item)
+        key = (item["sku"], item["size"])
+        slot = combined.setdefault(key, {"sku": item["sku"], "size": item["size"], "qty": 0, "VDN": 0, "Tatiawas": 0})
+        slot["qty"] += item["qty"]
+        slot[wh] += item["qty"]
+    return {
+        "warehouses": by_wh,
+        "combined": list(combined.values()),
+        "totals": {
+            "VDN": sum(i["qty"] for i in by_wh["VDN"]),
+            "Tatiawas": sum(i["qty"] for i in by_wh["Tatiawas"]),
+            "combined": sum(i["qty"] for i in combined.values()),
+        },
+    }
+
+
 def create_allotment(session_id: int, splits: list[dict], *, user: str) -> dict:
     """splits: [{sku, size, warehouse, qty}]. The same SKU may be split across both warehouses."""
     ensure_tables()
@@ -768,15 +975,36 @@ def list_warehouse_docs(warehouse: str = "", status: str = "") -> list[dict]:
         if warehouse:
             q += " AND warehouse=?"
             params.append(warehouse)
-        if status:
+        if status == "Open":
+            q += " AND status IN ('Pending','Partial')"
+        elif status:
             q += " AND status=?"
             params.append(status)
         q += " ORDER BY id DESC"
-        docs = []
-        for r in conn.execute(q, params).fetchall():
-            d = dict(r)
-            d["lines"] = _doc_lines(conn, d["doc_no"])
-            docs.append(d)
+        docs = [dict(r) for r in conn.execute(q, params).fetchall()]
+        if not docs:
+            return []
+        nos = [d["doc_no"] for d in docs]
+        marks = ",".join("?" * len(nos))
+        line_rows = conn.execute(
+            f"""SELECT doc_no, sku, size,
+                       COUNT(*) allotted,
+                       SUM(CASE WHEN received=1 THEN 1 ELSE 0 END) received
+                FROM fg_allot_pieces WHERE doc_no IN ({marks})
+                GROUP BY doc_no, sku, size ORDER BY sku""",
+            nos,
+        ).fetchall()
+        by_doc: dict[str, list] = {n: [] for n in nos}
+        for r in line_rows:
+            allotted = int(r["allotted"])
+            received = int(r["received"])
+            by_doc[r["doc_no"]].append({
+                "sku": r["sku"], "size": r["size"] or "",
+                "allotted": allotted, "received": received,
+                "pending": allotted - received,
+            })
+        for d in docs:
+            d["lines"] = by_doc.get(d["doc_no"], [])
         return docs
     finally:
         conn.close()
@@ -943,16 +1171,30 @@ def invoice_html(session_id: int) -> str:
     view = get_session(session_id)
     rows = "".join(
         f"<tr><td>{g['finishing_jo'] or g['source_jo']}</td><td>{g['so_number']}</td><td>{g['sku']}</td>"
-        f"<td>{g['size']}</td><td>{g['scanned']}</td></tr>"
+        f"<td>{g['size']}</td><td style='text-align:right'>{g['scanned']}</td></tr>"
         for g in view["groups"]
     )
+    total = int(view["scanned_qty"] or 0)
+    counted_at = view.get("submitted_at") or view.get("created_at") or ""
+    header = brand_header_html(
+        doc_title="Temporary finishing receipt",
+        doc_number=view["session_no"],
+        department="Finishing & Warehouse",
+    )
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>{view['session_no']}</title>
-    <style>body{{font-family:Arial,sans-serif;margin:24px}} table{{border-collapse:collapse;width:100%}}
-    td,th{{border:1px solid #ccc;padding:6px;font-size:13px;text-align:left}}</style></head><body>
-    <h2>Temporary finishing receipt {view['session_no']}</h2>
-    <p>Status: {view['status']}<br>Counted by {view['scanned_by']} at {view['created_at']}<br>
-    Verified by {view['verified_by'] or '—'} {view['verified_at'] or ''}<br>
-    Confirmed by {view['confirmed_by'] or '—'} {view['confirmed_at'] or ''}</p>
-    <table><tr><th>Finishing JO</th><th>Sales Order</th><th>SKU</th><th>Size</th><th>Scanned</th></tr>{rows}</table>
-    <p>This document does not post stock. Job Order receiving is posted only after confirmation.</p>
+    <style>body{{font-family:Arial,sans-serif;margin:24px;color:#0f172a}} table{{border-collapse:collapse;width:100%}}
+    td,th{{border:1px solid #ccc;padding:6px;font-size:13px;text-align:left}}
+    tfoot td{{font-weight:700}}</style></head><body>
+    {header}
+    <p>Status: {view['status']}</p>
+    <table style="margin-bottom:16px">
+      <tr><th>Counted by</th><td>{view['scanned_by'] or '—'}</td><th>Date / time</th><td>{_ist_label(counted_at)}</td></tr>
+      <tr><th>Verified by</th><td>{view['verified_by'] or '—'}</td><th>Date / time</th><td>{_ist_label(view.get('verified_at') or '')}</td></tr>
+      <tr><th>Confirmed by</th><td>{view['confirmed_by'] or '—'}</td><th>Date / time</th><td>{_ist_label(view.get('confirmed_at') or '')}</td></tr>
+    </table>
+    <table><thead><tr><th>Finishing JO</th><th>Sales Order</th><th>SKU</th><th>Size</th><th>Scanned (PCS)</th></tr></thead>
+    <tbody>{rows}</tbody>
+    <tfoot><tr><td colspan="4">Grand total</td><td style="text-align:right">{total} PCS</td></tr></tfoot>
+    </table>
+    <p>This document does not post stock. Job Order receiving is posted only after confirmation. All times are IST.</p>
     </body></html>"""

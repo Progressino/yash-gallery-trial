@@ -135,3 +135,112 @@ def test_warehouse_stock_moves_only_when_the_warehouse_confirms_and_a_new_style_
     assert float(item_db.get_item_by_code("KURTI-M")["stock"] or 0) == 1
     tat = next(d for d in pt.list_warehouse_docs("Tatiawas") if d["status"] == "Pending")
     assert tat["lines"][0]["pending"] == 1
+
+
+def test_screen_endpoints_from_tags_through_warehouse(client):
+    """The Finishing & Warehouse page: generate, scan, verify, allot, receive."""
+    types = {r["code"]: r["id"] for r in item_db.list_item_types()}
+    item_db.create_item("KURTI-M", "Kurti", types["FG"], uom="PCS")
+    _jo("JO-C1", "Cutting", "KURTI-M", 2)
+    _jo("JO-F1", "Finishing", "KURTI-M", 2)
+
+    made = client.post("/api/piece-tracking/barcodes/generate", json={"jo_number": "JO-C1", "user_name": "counter"})
+    assert made.status_code == 200, made.text
+    assert made.json()["created"] == 2
+    listed = client.get("/api/piece-tracking/barcodes", params={"jo_number": "JO-C1"})
+    assert listed.status_code == 200
+    codes = [r["piece_code"] for r in listed.json()]
+    printed = client.get("/api/piece-tracking/barcodes/print", params={"jo_number": "JO-C1"})
+    assert printed.status_code == 200 and codes[0] in printed.text
+
+    first = client.post("/api/piece-tracking/scan", json={"code": codes[0], "user_name": "counter"})
+    assert first.status_code == 200, first.text
+    session_id = first.json()["id"]
+    second = client.post("/api/piece-tracking/scan", json={"code": f"PC:{codes[1]}", "user_name": "counter"})
+    assert second.status_code == 200
+    assert second.json()["scanned_qty"] == 2
+    assert second.json()["groups"][0]["job_qty"] == 2
+    dup = client.post("/api/piece-tracking/scan", json={"code": codes[0], "user_name": "counter"})
+    assert dup.status_code == 400
+
+    resumed = client.get("/api/piece-tracking/session", params={"user_name": "counter"})
+    assert resumed.status_code == 200 and resumed.json()["id"] == session_id
+
+    removed = client.post("/api/piece-tracking/session/remove", json={
+        "session_id": session_id, "piece_code": codes[1], "user_name": "counter", "reason": "Counted twice by mistake",
+    })
+    assert removed.status_code == 200 and removed.json()["scanned_qty"] == 1
+    client.post("/api/piece-tracking/scan", json={"code": codes[1], "user_name": "counter"})
+
+    submitted = client.post("/api/piece-tracking/session/submit", json={"session_id": session_id, "user_name": "counter"})
+    assert submitted.status_code == 200 and submitted.json()["status"] == "Pending Verification"
+    invoice = client.get(f"/api/piece-tracking/sessions/{session_id}/invoice")
+    assert invoice.status_code == 200 and "Temporary finishing receipt" in invoice.text
+    same = client.post("/api/piece-tracking/session/verify", json={"session_id": session_id, "user_name": "counter"})
+    assert same.status_code == 400
+    verified = client.post("/api/piece-tracking/session/verify", json={"session_id": session_id, "user_name": "checker"})
+    assert verified.status_code == 200 and verified.json()["status"] == "Verified"
+    confirmed = client.post("/api/piece-tracking/session/confirm", json={"session_id": session_id, "user_name": "checker"})
+    assert confirmed.status_code == 200 and confirmed.json()["status"] == "Confirmed"
+    assert float(item_db.get_item_by_code("KURTI-M")["stock"] or 0) == 0
+
+    pending = client.get("/api/piece-tracking/allot/pending")
+    assert pending.status_code == 200 and sum(r["qty"] for r in pending.json()) == 2
+    hint = client.get("/api/piece-tracking/allot/suggest", params={"sku": "KURTI-M", "qty": 2})
+    assert hint.status_code == 200 and hint.json()["posted"] is False
+    assert hint.json()["suggested"]["VDN"] + hint.json()["suggested"]["Tatiawas"] == 2
+    sent = client.post("/api/piece-tracking/allot", json={
+        "session_id": session_id,
+        "user_name": "planner",
+        "splits": [
+            {"sku": "KURTI-M", "size": "M", "warehouse": "VDN", "qty": 2},
+            {"sku": "KURTI-M", "size": "M", "warehouse": "Tatiawas", "qty": 0},
+        ],
+    })
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["documents"][0]["warehouse"] == "VDN"
+
+    docs = client.get("/api/piece-tracking/warehouse", params={"warehouse": "VDN", "status": "Pending"})
+    assert docs.status_code == 200 and docs.json()[0]["lines"][0]["pending"] == 2
+    doc_no = docs.json()[0]["doc_no"]
+    partial = client.post("/api/piece-tracking/warehouse/receive", json={
+        "doc_no": doc_no, "user_name": "store", "short_close": False,
+        "lines": [{"sku": "KURTI-M", "size": "M", "qty": 1}],
+    })
+    assert partial.status_code == 200, partial.text
+    assert partial.json()["status"] == "Partial"
+    assert partial.json()["lines"][0]["pending"] == 1
+    assert float(item_db.get_item_by_code("KURTI-M")["stock"] or 0) == 1
+    done = client.post("/api/piece-tracking/warehouse/receive", json={
+        "doc_no": doc_no, "user_name": "store", "short_close": False,
+        "lines": [{"sku": "KURTI-M", "size": "M", "qty": 1}],
+    })
+    assert done.status_code == 200 and done.json()["status"] == "Confirmed"
+    assert float(item_db.get_item_by_code("KURTI-M")["stock"] or 0) == 2
+    stock = client.get("/api/piece-tracking/inventory")
+    assert stock.status_code == 200
+    assert stock.json()["totals"]["VDN"] == 2
+    invoice_done = client.get(f"/api/piece-tracking/sessions/{session_id}/invoice")
+    assert "Yash Gallery" in invoice_done.text
+    assert "Grand total" in invoice_done.text and "2 PCS" in invoice_done.text
+    assert "IST" in invoice_done.text
+
+
+def test_return_for_correction_keeps_history_and_blocks_edits_until_returned():
+    _jo("JO-C1", "Cutting", "KURTI-M", 2)
+    _jo("JO-F1", "Finishing", "KURTI-M", 2)
+    codes = [p["piece_code"] for p in pt.generate_barcodes("JO-C1")["pieces"]]
+    view = pt.scan_piece(codes[0], user="counter")
+    pt.scan_piece(codes[1], user="counter")
+    pt.submit_session(view["id"], user="counter")
+    with pytest.raises(ValueError, match="Return the document"):
+        pt.remove_scan(view["id"], codes[1], user="counter", reason="Wrong piece")
+    returned = pt.return_for_correction(view["id"], user="checker", reason="Physical count is short")
+    assert returned["status"] == "Open"
+    assert any(e["action"] == "returned" for e in returned["events"])
+    fixed = pt.remove_scan(view["id"], codes[1], user="counter", reason="Not in the carton")
+    assert fixed["scanned_qty"] == 1
+    again = pt.scan_piece(codes[1], user="counter")
+    assert again["scanned_qty"] == 2
+    html = pt.invoice_html(view["id"])
+    assert "Yash Gallery" in html and "2 PCS" in html and "IST" in html

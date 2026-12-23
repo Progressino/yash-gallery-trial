@@ -1278,6 +1278,25 @@ export default function Purchase() {
     },
   })
   const updateJWOStatusMut = useMutation({ mutationFn: ({ id, status }: { id: number; status: string }) => api.patch(`/purchase/jwo/${id}/status`, { status }), onSuccess: () => qc.invalidateQueries({ queryKey: ['jwos'] }) })
+  const [cancelJwoId, setCancelJwoId] = useState<number | null>(null)
+  const [cancelReason, setCancelReason] = useState('')
+  const [materialReturned, setMaterialReturned] = useState(false)
+  const [reverseReceipts, setReverseReceipts] = useState(false)
+  const cancelDuplicateMut = useMutation({
+    mutationFn: (id: number) => api.post(`/purchase/jwo/${id}/cancel-duplicate`, {
+      reason: cancelReason, material_returned: materialReturned, reverse_receipts: reverseReceipts,
+    }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['jwos'] })
+      qc.invalidateQueries({ queryKey: ['mins'] })
+      qc.invalidateQueries({ queryKey: ['grns'] })
+      setCancelJwoId(null)
+      setCancelReason('')
+      setMaterialReturned(false)
+      setReverseReceipts(false)
+    },
+    onError: (e: { response?: { data?: { detail?: string } } }) => window.alert(e?.response?.data?.detail || 'Could not cancel this Job Order.'),
+  })
 
   // ── NEW: Update JWO mutation ───────────────────────────────────────────────
   const updateJWOMut = useMutation({
@@ -2469,6 +2488,24 @@ export default function Purchase() {
                 {/* ── NEW: JWO Expanded view with Edit ── */}
                 {expanded === jwo.id && (
                   <div className="border-t px-4 pb-4 space-y-3">
+                    {canApprove && jwo.status !== 'Cancelled' && (
+                      <div className="pt-3 text-xs space-y-2">
+                        {cancelJwoId === jwo.id ? (
+                          <div className="border rounded-lg p-2 space-y-2 bg-amber-50">
+                            <p className="font-medium text-amber-900">Cancel this Job Order and reverse its material issue</p>
+                            <input value={cancelReason} onChange={e => setCancelReason(e.target.value)} placeholder="Cancellation reason" className="w-full border rounded px-2 py-1" />
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={materialReturned} onChange={e => setMaterialReturned(e.target.checked)} /> Grey fabric was not physically issued, or it has been returned to stock</label>
+                            <label className="flex items-center gap-2"><input type="checkbox" checked={reverseReceipts} onChange={e => setReverseReceipts(e.target.checked)} /> Reverse any GRN already posted against this Job Order</label>
+                            <div className="flex gap-2">
+                              <button type="button" disabled={!cancelReason.trim() || cancelDuplicateMut.isPending} onClick={() => cancelDuplicateMut.mutate(jwo.id)} className="px-2 py-1 rounded bg-red-600 text-white">Cancel and restore stock</button>
+                              <button type="button" onClick={() => setCancelJwoId(null)} className="px-2 py-1 border rounded">Close</button>
+                            </div>
+                          </div>
+                        ) : (
+                          <button type="button" onClick={() => setCancelJwoId(jwo.id)} className="text-red-600 hover:underline">Cancel duplicate Job Order</button>
+                        )}
+                      </div>
+                    )}
                     {editingJWO === jwo.id ? (
                       /* ── JWO Edit form ── */
                       <div className="space-y-3 pt-3">

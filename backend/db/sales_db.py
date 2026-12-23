@@ -277,9 +277,6 @@ def delete_so_line(lid: int, actor: str = "") -> dict:
         ln = dict(ln)
         so_number, sku = str(ln["so_number"] or "").strip(), str(ln["sku"] or "").strip()
         reasons: list[str] = []
-        n_lines = conn.execute("SELECT COUNT(*) FROM so_lines WHERE so_id=?", (ln["so_id"],)).fetchone()[0]
-        if n_lines <= 1:
-            reasons.append("it is the only line on the SO (cancel the SO instead)")
         for col, label in (("produced_qty", "produced"), ("dispatch_qty", "dispatched"), ("received_qty", "received")):
             if float(ln.get(col) or 0) > 0:
                 reasons.append(f"{label} qty is {float(ln[col]):g}")
@@ -294,6 +291,69 @@ def delete_so_line(lid: int, actor: str = "") -> dict:
         )
         conn.commit()
         return {"ok": True, "so_number": so_number, "sku": sku, "qty": float(ln.get("qty") or 0)}
+    finally:
+        conn.close()
+
+
+def add_so_line(soid: int, data: dict, actor: str = "") -> dict:
+    """Add a SKU / size line to an existing Sales Order and record the revision."""
+    init_db()
+    sku = str(data.get("sku") or "").strip()
+    qty = float(data.get("qty") or 0)
+    if not sku:
+        raise ValueError("SKU is required")
+    if qty <= 0:
+        raise ValueError("Quantity must be greater than zero")
+    conn = _connect()
+    try:
+        so = conn.execute("SELECT * FROM sales_orders WHERE id=?", (int(soid),)).fetchone()
+        if not so:
+            raise ValueError("Sales Order not found")
+        if str(so["status"] or "") in ("Closed", "Cancelled", "Dispatched"):
+            raise ValueError(f"Cannot add a line to a {so['status']} Sales Order")
+        existing = conn.execute(
+            "SELECT id FROM so_lines WHERE so_id=? AND upper(sku)=upper(?)",
+            (int(soid), sku),
+        ).fetchone()
+        if existing:
+            raise ValueError(f"{sku} is already on {so['so_number']}. Edit that line instead of adding it again.")
+        conn.execute(
+            """INSERT INTO so_lines
+               (so_id,sku,sku_name,qty,unit,rate,delivery_date,remarks,
+                hsn_code,gst_pct,merchant_code,priority,line_delivery_date,procurement_override)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (int(soid), sku, data.get("sku_name") or "", qty, data.get("unit") or "PCS",
+             data.get("rate") or 0, data.get("delivery_date") or "", data.get("remarks") or "",
+             data.get("hsn_code") or "", data.get("gst_pct") or 0,
+             data.get("merchant_code") or "", data.get("priority") or "Normal",
+             data.get("line_delivery_date") or "", data.get("procurement_override") or ""),
+        )
+        lid = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        conn.execute(
+            "INSERT INTO so_line_audit(so_id, so_number, sku, action, qty, actor, note) VALUES(?,?,?,?,?,?,?)",
+            (int(soid), so["so_number"], sku, "ADD_STYLE", qty, actor or "",
+             f"Style {sku} (qty {qty:g}) added to {so['so_number']}"),
+        )
+        conn.commit()
+        total = conn.execute("SELECT COALESCE(SUM(qty),0) FROM so_lines WHERE so_id=?", (int(soid),)).fetchone()[0]
+        return {
+            "ok": True, "id": lid, "so_number": so["so_number"], "sku": sku,
+            "qty": qty, "so_qty": float(total or 0),
+        }
+    finally:
+        conn.close()
+
+
+def list_so_line_audit(soid: int) -> list[dict]:
+    init_db()
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """SELECT sku, action, qty, actor, note, created_at
+               FROM so_line_audit WHERE so_id=? ORDER BY id""",
+            (int(soid),),
+        ).fetchall()
+        return [dict(r) for r in rows]
     finally:
         conn.close()
 
